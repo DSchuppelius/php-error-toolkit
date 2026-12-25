@@ -15,10 +15,23 @@ namespace ERRORToolkit\Logger;
 use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
 use ERRORToolkit\Exceptions\FileSystem\FileNotWrittenException;
 use ERRORToolkit\Factories\ConsoleLoggerFactory;
+use ERRORToolkit\Helper\OsHelper;
 use InvalidArgumentException;
 use Psr\Log\LogLevel;
 
 class FileLogger extends LoggerAbstract {
+    /** Rechte der Logdatei im Rückfall: nur der eigene Nutzer. */
+    private const FALLBACK_PERMISSIONS = 0600;
+
+    private const FALLBACK_PREFIX = 'php-error-toolkit-';
+
+    private const BOM = "\xEF\xBB\xBF";
+
+    /** Einmaliger Rückfallname dieses Prozesses (nur wenn der eigene Ordner nicht nutzbar ist). */
+    private static ?string $uniqueFallbackFile = null;
+
+    private static bool $fallbackReported = false;
+
     protected string $logFile;
     protected bool $isLoggingError = false;
     protected int $maxFileSize; // in Bytes
@@ -26,13 +39,17 @@ class FileLogger extends LoggerAbstract {
     protected int $filePermissions; // Berechtigungen für neue Logdateien
     protected bool $writeBom; // ob UTF-8 BOM geschrieben werden soll
     protected ?int $maxArchiveFiles; // Obergrenze aufbewahrter Archive (null = unbegrenzt)
+    private bool $rotationErrorReported = false;
 
     public function __construct(?string $logFile = null, string $logLevel = LogLevel::DEBUG, bool $failSafe = true, int $maxFileSize = 5242880, bool $rotateLogs = true, bool $enableDeduplication = true, int $filePermissions = 0660, bool $writeBom = true, ?int $maxArchiveFiles = 10) {
         parent::__construct($logLevel, $enableDeduplication);
 
-        // Standard-Logdatei, falls die gegebene Datei nicht beschreibbar ist
+        // Rückfall-Logdatei, falls keine angegeben oder ihr Verzeichnis nicht beschreibbar ist
         if (is_null($logFile) || ($failSafe && (!is_dir(dirname($logFile)) || !is_writable(dirname($logFile))))) {
-            $logFile = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'default.log';
+            $requested = $logFile;
+            $logFile = self::fallbackLogFile();
+            $filePermissions = self::FALLBACK_PERMISSIONS;
+            self::reportFallback($requested, $logFile);
         }
 
         $this->logFile = $logFile;
@@ -51,13 +68,119 @@ class FileLogger extends LoggerAbstract {
         }
 
         // Sicherstellen, dass die Datei existiert
-        if (!file_exists($logFile)) {
-            $initialContent = $this->writeBom ? "\xEF\xBB\xBF" : '';
-            if (@file_put_contents($logFile, $initialContent) === false) {
-                $this->handleWriteError("Fehler beim Erstellen der Logdatei");
-            }
-            @chmod($logFile, $this->filePermissions);
+        if (!file_exists($logFile) && !$this->createLogFile()) {
+            $this->handleWriteError("Fehler beim Erstellen der Logdatei");
         }
+    }
+
+    /**
+     * Rückfall-Logdatei im Temp-Verzeichnis: `php-error-toolkit-<uid>/default.log` in einem
+     * Ordner, den nur der eigene Nutzer betreten kann (0700). Ein fester Name direkt im
+     * gemeinsamen Temp-Verzeichnis ließe sich von jedem lokalen Nutzer vorab anlegen - als
+     * Verweis auf eine fremde Datei oder als eigene Datei zum Mitlesen (CWE-59, CWE-377).
+     * Ist der Ordnername fremd belegt, steht ein einmaliger Name ein (exklusiv, 0600).
+     */
+    private static function fallbackLogFile(): string {
+        $directory = self::privateFallbackDirectory();
+        if ($directory !== null) {
+            return $directory . DIRECTORY_SEPARATOR . 'default.log';
+        }
+
+        if (self::$uniqueFallbackFile === null || !is_file(self::$uniqueFallbackFile)) {
+            $file = @tempnam(sys_get_temp_dir(), self::FALLBACK_PREFIX);
+            if ($file === false) {
+                throw new FileNotWrittenException('Rückfall-Logdatei konnte nicht erstellt werden');
+            }
+            self::$uniqueFallbackFile = $file;
+        }
+
+        return self::$uniqueFallbackFile;
+    }
+
+    /**
+     * Legt den eigenen Rückfall-Ordner an oder prüft den vorhandenen; null, wenn er nicht
+     * sicher uns gehört. lstat() liefert Art, Eigentümer und Rechte in einem Zug und folgt
+     * keinem Verweis.
+     */
+    private static function privateFallbackDirectory(): ?string {
+        $uid = self::effectiveUserId();
+        if ($uid === null) {
+            return null;
+        }
+
+        $directory = sys_get_temp_dir() . DIRECTORY_SEPARATOR . self::FALLBACK_PREFIX . $uid;
+        @mkdir($directory, 0700);
+        clearstatcache(true, $directory);
+
+        $stat = @lstat($directory);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0040000 || $stat['uid'] !== $uid) {
+            return null;
+        }
+
+        // Windows kennt keine Gruppen-/Weltrechte in diesem Sinn (dort immer 0777)
+        if (!OsHelper::isWindows() && ($stat['mode'] & 0077) !== 0) {
+            return null;
+        }
+
+        return is_writable($directory) ? $directory : null;
+    }
+
+    /**
+     * Nutzer, dem neu angelegte Dateien dieses Prozesses gehören. Ohne posix-Erweiterung
+     * verrät ihn eine Wegwerfdatei; null, wenn auch die nicht anzulegen ist.
+     */
+    private static function effectiveUserId(): ?int {
+        if (function_exists('posix_geteuid')) {
+            return posix_geteuid();
+        }
+
+        $probe = @tmpfile();
+        if ($probe === false) {
+            return null;
+        }
+        $stat = fstat($probe);
+        fclose($probe);
+
+        return $stat === false ? null : $stat['uid'];
+    }
+
+    /**
+     * Meldet einmal je Prozess im PHP-Fehlerprotokoll, dass nicht in die gewünschte Datei
+     * protokolliert wird. Auf der Kommandozeile nur, wenn error_log auf eine Datei zeigt:
+     * Eine Zeile auf STDERR würde sonst die Ausgabe jedes Skripts stören.
+     */
+    private static function reportFallback(?string $requested, string $logFile): void {
+        if ($requested === null || self::$fallbackReported) {
+            return;
+        }
+        if (PHP_SAPI === 'cli' && (string) ini_get('error_log') === '') {
+            return;
+        }
+
+        self::$fallbackReported = true;
+        error_log("php-error-toolkit: Logverzeichnis von '$requested' fehlt oder ist nicht beschreibbar, Protokoll geht nach '$logFile'");
+    }
+
+    /**
+     * Legt die Logdatei mit den konfigurierten Rechten an, ohne sie zu kürzen: Hat ein
+     * anderer Prozess sie inzwischen angelegt und beschrieben, bleiben seine Zeilen stehen
+     * (das BOM kommt nur in eine leere Datei).
+     */
+    private function createLogFile(): bool {
+        $handle = @fopen($this->logFile, 'c');
+        if ($handle === false) {
+            return false;
+        }
+
+        @flock($handle, LOCK_EX);
+        $stat = fstat($handle);
+        if ($this->writeBom && $stat !== false && $stat['size'] === 0) {
+            @fwrite($handle, self::BOM);
+        }
+        fclose($handle);
+        @chmod($this->logFile, $this->filePermissions);
+
+        return true;
     }
 
     protected function writeLog(string $logEntry, string $level): void {
@@ -70,7 +193,12 @@ class FileLogger extends LoggerAbstract {
 
         // Prüfen auf maximale Dateigröße (mit clearstatcache für aktuelle Werte)
         clearstatcache(true, $this->logFile);
-        if (file_exists($this->logFile) && filesize($this->logFile) >= $this->maxFileSize) {
+        $size = @filesize($this->logFile);
+        if ($size === false) {
+            // Von einem anderen Prozess oder logrotate weggenommen: mit unseren Rechten neu
+            // anlegen, sonst entschiede die umask des Anhängens
+            $this->createLogFile();
+        } elseif ($size >= $this->maxFileSize) {
             $this->rotateLogFile();
         }
 
@@ -80,9 +208,7 @@ class FileLogger extends LoggerAbstract {
             clearstatcache(true, $this->logFile);
             // Datei existiert möglicherweise nicht mehr nach Rotation durch anderen Prozess
             if (!file_exists($this->logFile)) {
-                $initialContent = $this->writeBom ? "\xEF\xBB\xBF" : '';
-                @file_put_contents($this->logFile, $initialContent);
-                @chmod($this->logFile, $this->filePermissions);
+                $this->createLogFile();
             }
             $retried = @file_put_contents($this->logFile, $logEntry, FILE_APPEND | LOCK_EX);
             if ($retried === false) {
@@ -145,25 +271,35 @@ class FileLogger extends LoggerAbstract {
             if (!@rename($this->logFile, $archiveFile)) {
                 // Datei wurde möglicherweise bereits durch einen anderen Prozess rotiert
                 if (file_exists($this->logFile)) {
-                    $this->handleWriteError("Fehler beim Rotieren der Logdatei");
+                    $this->reportRotationError("Fehler beim Rotieren der Logdatei");
                 }
                 return;
             }
 
             $this->purgeOldArchives();
         } else {
-            $initialContent = $this->writeBom ? "\xEF\xBB\xBF" : '';
-            if (@file_put_contents($this->logFile, $initialContent) === false) {
-                $this->handleWriteError("Fehler beim Leeren der Logdatei");
+            if (@file_put_contents($this->logFile, $this->writeBom ? self::BOM : '') === false) {
+                $this->reportRotationError("Fehler beim Leeren der Logdatei");
             }
         }
 
         // Neue Logdatei mit korrekten Berechtigungen erstellen
         if (!file_exists($this->logFile)) {
-            $initialContent = $this->writeBom ? "\xEF\xBB\xBF" : '';
-            @file_put_contents($this->logFile, $initialContent);
-            @chmod($this->logFile, $this->filePermissions);
+            $this->createLogFile();
         }
+    }
+
+    /**
+     * Misslungene Rotation: einmal melden und in die bestehende Datei weiterschreiben. Eine
+     * zu große Logdatei ist kein Grund, den Aufrufer jedes log()-Aufrufs scheitern zu lassen.
+     */
+    private function reportRotationError(string $errorMessage): void {
+        if ($this->rotationErrorReported) {
+            return;
+        }
+
+        $this->rotationErrorReported = true;
+        $this->fallbackToConsole($errorMessage . ': ' . (error_get_last()['message'] ?? 'Unbekannter Fehler'));
     }
 
     /**

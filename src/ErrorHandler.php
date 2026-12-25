@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace ERRORToolkit;
 
 use ErrorException;
+use ERRORToolkit\Helper\ExceptionTrace;
 use Psr\Log\{LogLevel, LoggerInterface};
 use Throwable;
 
@@ -231,12 +232,12 @@ class ErrorHandler {
             'code' => $exception->getCode(),
             'file' => $exception->getFile(),
             'line' => $exception->getLine(),
-            'trace' => $exception->getTraceAsString(),
+            'trace' => ExceptionTrace::toString($exception),
         ]);
 
         if ($this->exitOnException) {
             // @codeCoverageIgnoreStart
-            $this->writeToStderr((string) $exception);
+            $this->writeToStderr(ExceptionTrace::describe($exception));
             exit(255);
             // @codeCoverageIgnoreEnd
         }
@@ -297,7 +298,11 @@ class ErrorHandler {
         // Logger flushen (Deduplizierung auflösen)
         $logger = $this->getLogger();
         if ($logger instanceof \ERRORToolkit\Contracts\Abstracts\LoggerAbstract) {
-            $logger->flushDuplicates();
+            try {
+                $logger->flushDuplicates();
+            } catch (Throwable) {
+                // Der fatale Fehler selbst ist bereits protokolliert
+            }
         }
     }
 
@@ -342,10 +347,19 @@ class ErrorHandler {
      */
     private function log(string $level, string $message, array $context = []): void {
         $logger = $this->getLogger();
+        $logged = false;
 
         if ($logger !== null) {
-            $logger->log($level, $message, $context);
-        } else {
+            try {
+                $logger->log($level, $message, $context);
+                $logged = true;
+            } catch (Throwable $e) {
+                // Ein Logger, der selbst scheitert, darf den gemeldeten Fehler nicht verdecken
+                error_log(sprintf('[%s] %s: %s', strtoupper(LogLevel::ERROR), get_class($e), $e->getMessage()));
+            }
+        }
+
+        if (!$logged) {
             // Absoluter Fallback: error_log()
             error_log(sprintf('[%s] %s', strtoupper($level), $message));
         }

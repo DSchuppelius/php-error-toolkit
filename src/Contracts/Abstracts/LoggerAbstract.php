@@ -12,18 +12,21 @@ declare(strict_types=1);
 
 namespace ERRORToolkit\Contracts\Abstracts;
 
+use ERRORToolkit\Helper\ExceptionTrace;
 use Psr\Log\{InvalidArgumentException, LogLevel, LoggerInterface};
 use Stringable;
+use Throwable;
 
 abstract class LoggerAbstract implements LoggerInterface {
     public const CONTEXT_KEY_MESSAGE_HEX = '_hexMessage';
 
     /**
-     * Kontext-Schlüssel (case-insensitive verglichen), deren Werte vor dem
-     * Schreiben einer Log-Zeile maskiert werden. Defense-in-depth: greift für
-     * jeden Logger und jede Kontext-Quelle, damit Secrets (Tokens,
-     * Authorization/Set-Cookie-Header, Passwörter) nicht in die Log-Datei
-     * serialisiert werden.
+     * Kontext-Schlüssel, deren Werte vor dem Schreiben einer Log-Zeile maskiert
+     * werden; verglichen ohne Groß/Klein und ohne Trennzeichen (api_key, API-Key,
+     * apiKey). Zusammensetzungen (db_password, mfaSecretKey) erkennt
+     * {@see self::isSensitiveKey()}. Defense-in-depth: greift für jeden Logger und
+     * jede Kontext-Quelle, damit Secrets (Tokens, Authorization/Set-Cookie-Header,
+     * Passwörter) nicht in die Log-Datei serialisiert werden.
      */
     protected const SENSITIVE_CONTEXT_KEYS = [
         'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'www-authenticate',
@@ -35,6 +38,27 @@ abstract class LoggerAbstract implements LoggerInterface {
     ];
 
     protected const REDACTED_PLACEHOLDER = '[redacted]';
+
+    /** Wörter, die einen Schlüssel an jeder Stelle als geheim ausweisen ("Sekretariat" u. ä. nicht). */
+    private const SENSITIVE_WORD_PATTERN = '/passwor[dt]|passwd|passphrase|kennwort|secret(?!ar)|credential|authorization/';
+
+    /**
+     * Endungen, die nur zusammen mit ihrem Vorwort oder als letztes Wort geheim sind. Bloße
+     * "key", "pass" und "tokens" bleiben lesbar: Sortier-, Cache- und Konfigurationsschlüssel,
+     * Durchläufe und Zählwerte.
+     */
+    private const SENSITIVE_SUFFIX_PATTERN = '/(?:^|_)(?:'
+        . '\w*token|(?:access|refresh|auth|api|bearer|session)_?tokens'
+        . '|(?:api|private|access|encryption|encrypt|crypto|signing|sign|master|auth|hmac|webhook|app)_?keys?'
+        . '|(?:db|database|mysql|smtp|imap|pop3|mail|ftp|sftp|ssh|http|proxy|user|login|auth|admin|root|owner)_?pass'
+        . '|pwd|pw|cookies?|jwt|otp|basic_auth'
+        . ')$/';
+
+    /** Letztes Wort, das eine Eigenschaft statt des Geheimnisses benennt (password_length, token_type). */
+    private const HARMLESS_SUFFIX_PATTERN = '/_(?:length|count|type|url|uri|endpoint|file|expires|expiry|expires_(?:at|in)|changed_at|status|strength)$/';
+
+    /** @var array<class-string, array<string, true>> Listennamen ohne Trennzeichen, je Loggerklasse */
+    private static array $compactSensitiveKeys = [];
 
     protected int $logLevel;
 
@@ -146,8 +170,7 @@ abstract class LoggerAbstract implements LoggerInterface {
     protected function createLogKey(string $level, string|Stringable $message, array $context): string {
         $contextKey = '';
         if (!empty($context)) {
-            $encoded = json_encode($context, JSON_UNESCAPED_UNICODE);
-            $contextKey = $encoded !== false ? $encoded : 'unserializable:' . json_last_error_msg();
+            $contextKey = self::encodeContext($context, JSON_UNESCAPED_UNICODE);
         }
         return $level . '|' . (string) $message . '|' . $contextKey;
     }
@@ -359,7 +382,7 @@ abstract class LoggerAbstract implements LoggerInterface {
         $timestamp = date('Y-m-d H:i:s');
         $caller ??= $this->resolveCaller();
         $messageString = self::sanitizeControlCharacters(self::interpolate((string) $message, $context));
-        $contextString = empty($context) ? '' : ' ' . json_encode($context);
+        $contextString = empty($context) ? '' : ' ' . self::encodeContext($context);
 
         if (!$includeMessageHex) {
             return "[{$timestamp}] {$level} [{$caller}]: {$messageString}{$contextString}";
@@ -389,8 +412,8 @@ abstract class LoggerAbstract implements LoggerInterface {
 
     /**
      * Redigiert rekursiv Werte, deren Schlüssel als sensibel gilt
-     * (case-insensitive). Greift auch in verschachtelte Arrays (z. B. den
-     * response_headers-Teilbaum), sodass Authorization/Set-Cookie/Token-Werte
+     * ({@see self::isSensitiveKey()}). Greift auch in verschachtelte Arrays (z. B.
+     * den response_headers-Teilbaum), sodass Authorization/Set-Cookie/Token-Werte
      * nicht in die Log-Zeile serialisiert werden.
      *
      * @param array<array-key, mixed> $context
@@ -398,14 +421,63 @@ abstract class LoggerAbstract implements LoggerInterface {
      */
     protected static function redactSensitiveContext(array $context): array {
         foreach ($context as $key => $value) {
-            if (is_string($key) && in_array(strtolower($key), static::SENSITIVE_CONTEXT_KEYS, true)) {
-                $context[$key] = static::REDACTED_PLACEHOLDER;
+            if (is_string($key) && static::isSensitiveKey($key)) {
+                // Ein Schalter (password_required, hasApiKey) verrät nichts und hilft bei der Diagnose
+                $context[$key] = is_bool($value) ? $value : static::REDACTED_PLACEHOLDER;
             } elseif (is_array($value)) {
                 $context[$key] = static::redactSensitiveContext($value);
             }
         }
 
         return $context;
+    }
+
+    /**
+     * Kontext mit maskierten Geheimnissen, für Aufrufer außerhalb der Logger
+     * (der ErrorLog-Trait setzt damit Platzhalter in die Nachricht ein).
+     *
+     * @param array<array-key, mixed> $context
+     * @return array<array-key, mixed>
+     */
+    public static function redactContext(array $context): array {
+        return static::redactSensitiveContext($context);
+    }
+
+    /**
+     * Ob ein Kontext-Schlüssel ein Geheimnis benennt: Listenname (auch als
+     * camelCase oder mit anderen Trennzeichen) oder gängige Zusammensetzung.
+     */
+    protected static function isSensitiveKey(string $key): bool {
+        // camelCase und Trennzeichen auf Kleinschreibung mit "_" bringen
+        $words = preg_replace(['/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/', '/[^A-Za-z0-9\x80-\xFF]+/'], '_', $key) ?? $key;
+        $words = trim(strtolower($words), '_');
+
+        self::$compactSensitiveKeys[static::class] ??= array_fill_keys(
+            array_map(static fn (string $name): string => str_replace(['-', '_'], '', strtolower($name)), static::SENSITIVE_CONTEXT_KEYS),
+            true
+        );
+        if (isset(self::$compactSensitiveKeys[static::class][str_replace('_', '', $words)])) {
+            return true;
+        }
+
+        if (preg_match(self::HARMLESS_SUFFIX_PATTERN, $words) === 1) {
+            return false;
+        }
+
+        return preg_match(self::SENSITIVE_WORD_PATTERN, $words) === 1
+            || preg_match(self::SENSITIVE_SUFFIX_PATTERN, $words) === 1;
+    }
+
+    /**
+     * Kontext als JSON. Ein nicht darstellbarer Wert (ungültiges UTF-8, Ressource,
+     * Rekursion) wird ersetzt, statt den ganzen Kontext zu verlieren.
+     *
+     * @param array<array-key, mixed> $context
+     */
+    private static function encodeContext(array $context, int $flags = 0): string {
+        $encoded = json_encode($context, $flags | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+
+        return $encoded !== false ? $encoded : '[context not serializable: ' . json_last_error_msg() . ']';
     }
 
     /**
@@ -433,10 +505,12 @@ abstract class LoggerAbstract implements LoggerInterface {
         $replace = [];
         foreach ($context as $key => $val) {
             if (is_string($key) && !str_starts_with($key, '_')) {
-                if (is_null($val) || is_scalar($val) || (is_object($val) && method_exists($val, '__toString'))) {
+                if ($val instanceof Throwable) {
+                    $replace['{' . $key . '}'] = ExceptionTrace::describe($val); // (string) $val nennt Argumentwerte
+                } elseif (is_null($val) || is_scalar($val) || (is_object($val) && method_exists($val, '__toString'))) {
                     $replace['{' . $key . '}'] = (string) $val;
                 } elseif (is_array($val)) {
-                    $replace['{' . $key . '}'] = (string) json_encode($val);
+                    $replace['{' . $key . '}'] = self::encodeContext($val);
                 } elseif (is_object($val)) {
                     $replace['{' . $key . '}'] = get_class($val);
                 }

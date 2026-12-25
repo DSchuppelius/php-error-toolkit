@@ -13,6 +13,8 @@ declare(strict_types=1);
 namespace Tests;
 
 use ERRORToolkit\Logger\ConsoleLogger;
+use ERRORToolkit\Traits\ErrorLog;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LogLevel;
 
@@ -105,5 +107,86 @@ class LoggerRedactionTest extends TestCase {
         // The ESC (0x1B) byte injected via the message must be gone.
         $this->assertStringNotContainsString("\x1b[31m", $output);
         $this->assertStringContainsString('RED', $output);
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function secretKeys(): iterable {
+        $keys = [
+            // Listennamen in anderer Schreibweise
+            'apiKey', 'API-Key', 'X_API_KEY', 'accessToken', 'Access-Token', 'privateKey', 'clientSecret', 'Set_Cookie', 'AUTHORIZATION',
+            // Zusammensetzungen
+            'db_password', 'smtpPassword', 'DB_PASSWORD', 'dbpassword', 'user-passwd', 'new_password', 'password_confirmation', 'password2',
+            'mfaSecretKey', 'webhook_secret', 'secrets', 'credentials', 'smtp_credentials', 'http_authorization', 'db.password',
+            'csrfToken', 'session_token', 'refresh_tokens', 'encryption_key', 'APP_KEY', 'x-goog-api-key', 'db_pass', 'smtpPass',
+            's_pw', 'pwd', 'MYSQL_PWD', 'session_cookie', 'jwt', 'datenbank_passwort', 'Kennwort',
+        ];
+        foreach ($keys as $key) {
+            yield $key => [$key];
+        }
+    }
+
+    #[DataProvider('secretKeys')]
+    public function test_compound_and_differently_written_keys_are_redacted(string $key): void {
+        $stream = self::createStream();
+        $this->logger($stream)->error('x', ['outer' => [$key => 'geheimer-wert']]);
+
+        $this->assertStringNotContainsString('geheimer-wert', self::readStream($stream));
+    }
+
+    /** @return iterable<string, array{string}> */
+    public static function harmlessKeys(): iterable {
+        $keys = [
+            'key', 'keys', 'sort_key', 'cacheKey', 'primary_key', 'public_key', 'keyword', 'pass', 'ocr_pass', 'passed', 'bypass', 'tokens', 'max_tokens',
+            'token_count', 'token_type', 'password_length', 'passwordFile', 'expires_in', 'author', 'authorized', 'auth_method', 'secretary', 'Sekretariat',
+            'monkey', 'compass', 'company', 'path', 'file', 'line', 'trace', 'cookie_count',
+        ];
+        foreach ($keys as $key) {
+            yield $key => [$key];
+        }
+    }
+
+    #[DataProvider('harmlessKeys')]
+    public function test_ordinary_keys_stay_readable(string $key): void {
+        $stream = self::createStream();
+        $this->logger($stream)->error('x', [$key => 'lesbarer-wert']);
+
+        $this->assertStringContainsString('lesbarer-wert', self::readStream($stream));
+    }
+
+    public function test_flags_about_secrets_stay_readable(): void {
+        $stream = self::createStream();
+        $this->logger($stream)->error('x', ['password_required' => true, 'hasApiKey' => false]);
+
+        $this->assertStringContainsString('{"password_required":true,"hasApiKey":false}', self::readStream($stream));
+    }
+
+    public function test_trait_does_not_interpolate_secrets_into_the_message(): void {
+        $stream = self::createStream();
+        $consumer = new class {
+            use ErrorLog;
+        };
+        $consumer::setLogger($this->logger($stream));
+
+        $consumer::logError('Anmeldung als {user} mit {db_password} an {options}', [
+            'user' => 'alice',
+            'db_password' => 'geheimer-wert',
+            'options' => ['apiKey' => 'zweiter-wert', 'host' => 'db1'],
+        ]);
+        $output = self::readStream($stream);
+
+        $this->assertStringNotContainsString('geheimer-wert', $output);
+        $this->assertStringNotContainsString('zweiter-wert', $output);
+        $this->assertStringContainsString('Anmeldung als alice mit [redacted] an ', $output);
+        $this->assertStringContainsString('"host":"db1"', $output);
+    }
+
+    public function test_invalid_utf8_does_not_drop_the_whole_context(): void {
+        $stream = self::createStream();
+        $this->logger($stream)->error('Parse failed: {rows}', ['file' => "M\xFCller.csv", 'line' => 5, 'rows' => ["\xFC", 'zwei']]);
+        $output = self::readStream($stream);
+
+        $this->assertStringContainsString('"line":5', $output);
+        $this->assertStringContainsString('ller.csv', $output);
+        $this->assertStringContainsString('Parse failed: ["\ufffd","zwei"]', $output);
     }
 }

@@ -15,6 +15,7 @@ namespace ERRORToolkit\Traits;
 use BadMethodCallException;
 use Closure;
 use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
+use ERRORToolkit\Helper\ExceptionTrace;
 use ERRORToolkit\LoggerRegistry;
 use Psr\Log\{LogLevel, LoggerInterface};
 use Throwable;
@@ -224,7 +225,11 @@ trait ErrorLog {
      * @param array<string, mixed> $context
      */
     private static function logInternal(string $level, string $message, array $context = []): void {
-        $message = LoggerAbstract::interpolate($message, $context);
+        // Erst maskieren, dann einsetzen: In der fertigen Nachricht findet kein Logger mehr
+        // heraus, welcher Teil unter einem geheimen Schlüssel stand
+        if ($context !== [] && str_contains($message, '{')) {
+            $message = LoggerAbstract::interpolate($message, LoggerAbstract::redactContext($context));
+        }
 
         $logger = self::$logger ?? LoggerRegistry::getLogger();
 
@@ -356,7 +361,7 @@ trait ErrorLog {
             'code' => $exception->getCode(),
             'file' => $exception->getFile(),
             'line' => $exception->getLine(),
-            'trace' => $exception->getTraceAsString(),
+            'trace' => ExceptionTrace::toString($exception),
         ];
 
         if ($exception->getPrevious() !== null) {

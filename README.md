@@ -1,6 +1,6 @@
 # PHP Error Toolkit
 
-[![PHP Version](https://img.shields.io/badge/PHP-8.1--8.5-blue.svg)](https://www.php.net/)
+[![PHP Version](https://img.shields.io/badge/PHP-8.2--8.6-blue.svg)](https://www.php.net/)
 [![PSR-3 Compliant](https://img.shields.io/badge/PSR--3-Compliant-green.svg)](https://www.php-fig.org/psr/psr-3/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -33,7 +33,7 @@ composer require dschuppelius/php-error-toolkit
 
 ## Requirements
 
-- PHP 8.1 to 8.5
+- PHP 8.2 to 8.6
 - PSR-3 Log Interface
 
 ## Quick Start
@@ -314,7 +314,8 @@ class Calculator {
 
 ### Log Exceptions
 
-Log exceptions with full stack trace:
+Log exceptions with full stack trace. The trace names file, line and function but no argument values (PHP's own
+`getTraceAsString()` prints the beginning of every string argument unless `zend.exception_ignore_args` is on):
 
 ```php
 use ERRORToolkit\Traits\ErrorLog;
@@ -510,7 +511,7 @@ class ApiService {
             $this->logError('API request failed', [
                 ...$context,
                 'error' => $e->getMessage(),
-                'trace' => $e->getTraceAsString()
+                'trace' => ExceptionTrace::toString($e) // ERRORToolkit\Helper\ExceptionTrace: no argument values
             ]);
         }
     }
@@ -540,12 +541,29 @@ use Psr\Log\LogLevel;
 $logger = new FileLogger(
     logFile: '/var/log/app.log',
     logLevel: LogLevel::INFO,
-    failSafe: true,           // Fallback to the temp directory if the log directory is not writable
+    failSafe: true,           // Fall back to a private file if the log directory is not writable (see below)
     maxFileSize: 5000000,     // 5MB before rotation
     rotateLogs: true,         // Archive as <file>.YYYYmmdd_HHMMSS when rotating
     maxArchiveFiles: 10       // Keep at most 10 archives (null = unlimited)
 );
 ```
+
+Without a log file, or if its directory is missing or not writable (`failSafe: true`), the logger writes to
+`<temp>/php-error-toolkit-<uid>/default.log` - a directory only the current user can enter (0700, file 0600). If that
+name is taken by someone else, a unique file (0600) is used instead. `getLogFile()` returns the path actually used, and
+an unusable log directory is reported once per process in PHP's `error_log` (on the command line only if `error_log`
+is set).
+
+If the rotation fails (the directory belongs to someone else), the logger reports it once and keeps writing to the
+existing file. If writing itself fails, `log()` throws `FileNotWrittenException`.
+
+### Redaction of Secrets
+
+The loggers mask context values whose key names a secret, at any nesting level: `password`, `token`, `api_key`,
+`authorization`, `cookie` and similar, regardless of case and separators (`apiKey`, `X-Api-Key`), as well as compounds
+such as `db_password`, `mfaSecretKey` or `webhook_secret`. Booleans (`password_required`) and descriptive keys
+(`token_type`, `password_length`) stay readable. `ErrorLog` applies the same rule before it inserts `{placeholder}`
+values into the message. Secrets written directly into the message text are not recognised.
 
 ## Testing
 

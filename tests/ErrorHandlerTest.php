@@ -250,6 +250,33 @@ class ErrorHandlerTest extends TestCase {
         $handler->handleError(E_NOTICE, 'No logger available', __FILE__, __LINE__);
     }
 
+    /**
+     * Ein Logger, der selbst wirft (volle Platte, fehlende Rechte), darf den gemeldeten
+     * Fehler weder verdecken noch den Handler abbrechen.
+     */
+    public function test_failing_logger_does_not_hide_the_original_error(): void {
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->method('log')->willThrowException(new \RuntimeException('Platte voll'));
+        $errorLog = tempnam(sys_get_temp_dir(), 'etk_handler_');
+        $this->assertNotFalse($errorLog);
+        ini_set('error_log', $errorLog);
+
+        try {
+            $handler = ErrorHandler::createUnregistered($logger);
+            $handler->handleException(new \RuntimeException('eigentlicher Fehler'));
+            $handled = $handler->handleError(E_WARNING, 'eigentliche Warnung', __FILE__, __LINE__);
+            $output = (string) file_get_contents($errorLog);
+        } finally {
+            ini_restore('error_log');
+            unlink($errorLog);
+        }
+
+        $this->assertTrue($handled);
+        $this->assertStringContainsString('eigentlicher Fehler', $output);
+        $this->assertStringContainsString('eigentliche Warnung', $output);
+        $this->assertStringContainsString('Platte voll', $output);
+    }
+
     // --- Integration: register/unregister (separater Prozess) -----
 
     #[RunInSeparateProcess]
