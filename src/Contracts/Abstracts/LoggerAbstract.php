@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace ERRORToolkit\Contracts\Abstracts;
 
 use ERRORToolkit\Helper\ExceptionTrace;
+use ERRORToolkit\LogFilter;
 use Psr\Log\{InvalidArgumentException, LogLevel, LoggerInterface};
 use Stringable;
 use Throwable;
@@ -338,6 +339,14 @@ abstract class LoggerAbstract implements LoggerInterface {
             return;
         }
 
+        // Vor der Deduplizierung: Auch der gemerkte Eintrag ("(xN)") trägt nur gefilterten Text
+        if (LogFilter::isActive()) {
+            if (LogFilter::isRunning()) {
+                return; // Zeile aus dem Filter selbst, sonst liefe er endlos
+            }
+            [$message, $context] = $this->applyLogFilter((string) $message, $context);
+        }
+
         // Deduplizierung (Write-Through): Das erste Auftreten wird sofort
         // geschrieben, nur unmittelbare Wiederholungen werden unterdrückt und
         // beim nächsten anderen Eintrag bzw. Flush als "(xN)" zusammengefasst.
@@ -370,6 +379,28 @@ abstract class LoggerAbstract implements LoggerInterface {
 
         $logEntry = $this->generateLogEntry($level, $message, $context, $caller);
         $this->writeLog($logEntry, $level);
+    }
+
+    /**
+     * Wendet den {@see LogFilter} auf die fertige Nachricht (Platzhalter eingesetzt) und
+     * auf den Kontext an. Geheimnisse werden vorher maskiert: Ihr Schlüssel ist danach
+     * womöglich nicht mehr wiederzuerkennen.
+     *
+     * @param array<string, mixed> $context
+     * @return array{0: string, 1: array<string, mixed>}
+     */
+    private function applyLogFilter(string $message, array $context): array {
+        [$context, $includeMessageHex] = $this->extractInternalContextFlags($context);
+        $context = static::redactSensitiveContext($context);
+        $message = LogFilter::apply(self::interpolate($message, $context));
+
+        /** @var array<string, mixed> $context */
+        $context = LogFilter::applyToContext($context);
+        if ($includeMessageHex) {
+            $context[self::CONTEXT_KEY_MESSAGE_HEX] = true;
+        }
+
+        return [$message, $context];
     }
 
     /**

@@ -21,6 +21,7 @@ A PSR-3 compliant logging library built for PHP 8.1+ with a focus on console and
 - 🧪 **Fully Tested** - Comprehensive test suite with PHPUnit
 - 🔌 **Laravel Bridge** - auto-discovered `ErrorToolkitServiceProvider` routes toolkit logs into a Laravel log channel (`ERROR_TOOLKIT_LOG_CHANNEL`, see `config/error-toolkit.php`)
 - 🧩 **Custom Resolver** - `LoggerRegistry::setLoggerResolver()` injects a closure that resolves the logger lazily, for hosts that build it from their own container
+- 🧹 **Text Filter** - `LogFilter::set()` passes every line through a closure of yours before it is compared or written, e.g. to shorten personal data (off by default)
 - 🗄️ **Archive Limit** - `FileLogger` keeps at most `maxArchiveFiles` rotated files (default 10; `null` keeps all)
 
 ## Installation
@@ -563,7 +564,36 @@ The loggers mask context values whose key names a secret, at any nesting level: 
 `authorization`, `cookie` and similar, regardless of case and separators (`apiKey`, `X-Api-Key`), as well as compounds
 such as `db_password`, `mfaSecretKey` or `webhook_secret`. Booleans (`password_required`) and descriptive keys
 (`token_type`, `password_length`) stay readable. `ErrorLog` applies the same rule before it inserts `{placeholder}`
-values into the message. Secrets written directly into the message text are not recognised.
+values into the message. Secrets written directly into the message text are not recognised - see the next section.
+
+### Filtering Log Text
+
+`LogFilter` takes one closure for the whole process. It receives text and returns text, e.g. to shorten names or
+account numbers that libraries write into their messages. Without a filter (default) nothing changes. The package ships
+no rules of its own: what has to go is up to your application.
+
+```php
+use ERRORToolkit\LogFilter;
+
+// Once, before the first line is logged
+LogFilter::set(static fn (string $text): string => preg_replace('/\bcustomer-\d+/', 'customer-***', $text) ?? '');
+
+LogFilter::set(null); // off again
+```
+
+- **What is filtered:** the finished message (placeholders already inserted) and every string in the context - nested
+  arrays, array keys, exception messages and traces, and the data of objects as it would be printed. This happens
+  before deduplication, so entries that are equal after filtering count as repetitions, and the `(xN)` summary carries
+  filtered text as well. Values under a secret key are masked first.
+- **Where:** all loggers of this package, the `ErrorLog` fallback without a logger (`error_log`, STDERR, syslog, temp
+  file) and the output of `ErrorHandler`. Not filtered: the caller in the line (class, file, line number), listeners
+  registered with `ErrorHandler::addListener()`, and third-party PSR-3 loggers in the `LoggerRegistry` - call
+  `LogFilter::apply()` and `LogFilter::applyToContext()` in a processor of that logger.
+- **When:** only for entries that are written; entries below the log level never reach the filter. It runs once per
+  message and once per string in the context, so keep it fast.
+- **If the filter fails** (exception or no string returned), the entry is still written, with
+  `[text withheld: log filter failed]` in place of the text; the unfiltered text never ends up in the log. Lines the
+  filter logs itself are dropped.
 
 ## Testing
 

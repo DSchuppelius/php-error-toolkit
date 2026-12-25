@@ -16,7 +16,7 @@ use BadMethodCallException;
 use Closure;
 use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
 use ERRORToolkit\Helper\ExceptionTrace;
-use ERRORToolkit\LoggerRegistry;
+use ERRORToolkit\{LogFilter, LoggerRegistry};
 use Psr\Log\{LogLevel, LoggerInterface};
 use Throwable;
 
@@ -254,11 +254,18 @@ trait ErrorLog {
      * geschrieben; syslog nur noch ohne LOG_PERROR, denn dessen ungepuffertes
      * stderr-Echo verschränkt sich mit stdout (z. B. PHPUnit in CI) und
      * zerschreibt Log-Zeilen.
+     *
+     * Ein gesetzter {@see LogFilter} gilt auch hier; Zeilen, die er selbst auslöst,
+     * fallen wie bei den Loggern weg.
      */
     private static function logFallback(string $level, string $message): void {
         if (self::getSyslogLevel($level) > LOG_NOTICE) {
             return; // Info/Debug ohne registrierten Logger unterdrücken
         }
+        if (LogFilter::isRunning()) {
+            return;
+        }
+        $message = LogFilter::apply($message);
 
         $caller = LoggerAbstract::getExternalCaller();
         $callerString = $caller['class'] !== null ? "{$caller['class']}::{$caller['function']}()" : $caller['function'];
