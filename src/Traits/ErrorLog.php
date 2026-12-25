@@ -225,7 +225,11 @@ trait ErrorLog {
      * @param array<string, mixed> $context
      */
     private static function logInternal(string $level, string $message, array $context = []): void {
-        $message = LoggerAbstract::interpolate($message, $context);
+        // Erst maskieren, dann einsetzen: In der fertigen Nachricht findet kein Logger mehr
+        // heraus, welcher Teil unter einem geheimen Schlüssel stand
+        if ($context !== [] && str_contains($message, '{')) {
+            $message = LoggerAbstract::interpolate($message, LoggerAbstract::redactContext($context));
+        }
 
         $logger = self::$logger ?? LoggerRegistry::getLogger();
 
