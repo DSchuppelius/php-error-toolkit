@@ -1,6 +1,6 @@
 # PHP Error Toolkit
 
-[![PHP Version](https://img.shields.io/badge/PHP-8.1--8.5-blue.svg)](https://www.php.net/)
+[![PHP Version](https://img.shields.io/badge/PHP-8.2--8.6-blue.svg)](https://www.php.net/)
 [![PSR-3 Compliant](https://img.shields.io/badge/PSR--3-Compliant-green.svg)](https://www.php-fig.org/psr/psr-3/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
@@ -33,7 +33,7 @@ composer require dschuppelius/php-error-toolkit
 
 ## Requirements
 
-- PHP 8.1 to 8.5
+- PHP 8.2 to 8.6
 - PSR-3 Log Interface
 
 ## Quick Start
