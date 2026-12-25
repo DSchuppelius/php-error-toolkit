@@ -168,6 +168,8 @@ class ErrorHandler {
 
     /**
      * Registriert einen Callback der bei bestimmten Log-Levels aufgerufen wird.
+     * Er bekommt Nachricht und Kontext, wie sie gemeldet wurden: ungefiltert, auch wenn
+     * ein {@see LogFilter} gesetzt ist.
      *
      * @param string $level PSR-3 LogLevel (z.B. LogLevel::CRITICAL)
      * @param callable(string, array<string, mixed>): void $callback
@@ -237,7 +239,7 @@ class ErrorHandler {
 
         if ($this->exitOnException) {
             // @codeCoverageIgnoreStart
-            $this->writeToStderr(ExceptionTrace::describe($exception));
+            $this->writeToStderr(LogFilter::apply(ExceptionTrace::describe($exception)));
             exit(255);
             // @codeCoverageIgnoreEnd
         }
@@ -355,13 +357,13 @@ class ErrorHandler {
                 $logged = true;
             } catch (Throwable $e) {
                 // Ein Logger, der selbst scheitert, darf den gemeldeten Fehler nicht verdecken
-                error_log(sprintf('[%s] %s: %s', strtoupper(LogLevel::ERROR), get_class($e), $e->getMessage()));
+                error_log(sprintf('[%s] %s: %s', strtoupper(LogLevel::ERROR), get_class($e), LogFilter::apply($e->getMessage())));
             }
         }
 
         if (!$logged) {
             // Absoluter Fallback: error_log()
-            error_log(sprintf('[%s] %s', strtoupper($level), $message));
+            error_log(sprintf('[%s] %s', strtoupper($level), LogFilter::apply($message)));
         }
 
         // Registrierte Listener für dieses Level benachrichtigen
