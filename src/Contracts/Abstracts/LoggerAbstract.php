@@ -12,8 +12,10 @@ declare(strict_types=1);
 
 namespace ERRORToolkit\Contracts\Abstracts;
 
+use ERRORToolkit\Helper\ExceptionTrace;
 use Psr\Log\{InvalidArgumentException, LogLevel, LoggerInterface};
 use Stringable;
+use Throwable;
 
 abstract class LoggerAbstract implements LoggerInterface {
     public const CONTEXT_KEY_MESSAGE_HEX = '_hexMessage';
@@ -433,7 +435,9 @@ abstract class LoggerAbstract implements LoggerInterface {
         $replace = [];
         foreach ($context as $key => $val) {
             if (is_string($key) && !str_starts_with($key, '_')) {
-                if (is_null($val) || is_scalar($val) || (is_object($val) && method_exists($val, '__toString'))) {
+                if ($val instanceof Throwable) {
+                    $replace['{' . $key . '}'] = ExceptionTrace::describe($val); // (string) $val nennt Argumentwerte
+                } elseif (is_null($val) || is_scalar($val) || (is_object($val) && method_exists($val, '__toString'))) {
                     $replace['{' . $key . '}'] = (string) $val;
                 } elseif (is_array($val)) {
                     $replace['{' . $key . '}'] = (string) json_encode($val);

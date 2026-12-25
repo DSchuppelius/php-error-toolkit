@@ -15,6 +15,7 @@ namespace ERRORToolkit\Traits;
 use BadMethodCallException;
 use Closure;
 use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
+use ERRORToolkit\Helper\ExceptionTrace;
 use ERRORToolkit\LoggerRegistry;
 use Psr\Log\{LogLevel, LoggerInterface};
 use Throwable;
@@ -356,7 +357,7 @@ trait ErrorLog {
             'code' => $exception->getCode(),
             'file' => $exception->getFile(),
             'line' => $exception->getLine(),
-            'trace' => $exception->getTraceAsString(),
+            'trace' => ExceptionTrace::toString($exception),
         ];
 
         if ($exception->getPrevious() !== null) {
