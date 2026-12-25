@@ -55,8 +55,10 @@ class FileLoggerTest extends TestCase {
         $logger = new FileLogger(null, LogLevel::DEBUG, true, 5000000, true, enableDeduplication: false);
         $logger->log(LogLevel::DEBUG, "Message in default file");
 
-        $defaultLog = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'default.log';
+        $defaultLog = $logger->getLogFile();
 
+        $this->assertStringStartsWith(sys_get_temp_dir() . DIRECTORY_SEPARATOR, $defaultLog);
+        $this->assertNotSame(sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'default.log', $defaultLog, "Fester Name im gemeinsamen Temp-Verzeichnis (FileLoggerFallbackTest).");
         $this->assertFileExists($defaultLog, "Default-Logdatei sollte erstellt werden.");
         $this->assertStringContainsString("Message in default file", (string) file_get_contents($defaultLog));
 
@@ -178,6 +180,95 @@ class FileLoggerTest extends TestCase {
         } finally {
             array_map('unlink', glob($dir . DIRECTORY_SEPARATOR . '*') ?: []);
             @rmdir($dir);
+        }
+    }
+
+    /**
+     * Mehrere Prozesse rotieren dieselbe Datei: Das Neuanlegen nach dem Umbenennen darf
+     * Zeilen nicht abschneiden, die ein anderer Prozess dort schon angehängt hat.
+     */
+    public function test_parallel_rotation_does_not_truncate_lines_of_other_processes(): void {
+        $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rotpar_' . uniqid();
+        mkdir($dir);
+        $logFile = $dir . DIRECTORY_SEPARATOR . 'app.log';
+        $processes = 6;
+        $lines = 1500;
+        $code = 'require $argv[1]; $l = new ERRORToolkit\Logger\FileLogger($argv[2], "debug", true, 4000, true, false, 0660, true, null);'
+            . ' for ($i = 0; $i < (int) $argv[3]; $i++) { $l->info("Zeile $argv[4]-$i."); }';
+
+        try {
+            $running = [];
+            for ($p = 0; $p < $processes; $p++) {
+                $process = proc_open([PHP_BINARY, '-r', $code, '--', dirname(__DIR__) . '/vendor/autoload.php', $logFile, (string) $lines, (string) $p], [['file', '/dev/null', 'r'], ['file', $dir . '/out', 'a'], ['file', $dir . '/out', 'a']], $pipes);
+                $this->assertIsResource($process);
+                $running[] = $process;
+            }
+            foreach ($running as $process) {
+                proc_close($process);
+            }
+
+            $total = 0;
+            foreach (glob($logFile . '*') ?: [] as $file) {
+                $total += substr_count((string) file_get_contents($file), 'Zeile ');
+            }
+
+            $this->assertSame($processes * $lines, $total);
+            $this->assertSame('', file_get_contents($dir . '/out'), 'Keine Warnungen und Fehler aus dem Logger.');
+        } finally {
+            array_map('unlink', glob($dir . DIRECTORY_SEPARATOR . '*') ?: []);
+            @rmdir($dir);
+        }
+    }
+
+    /**
+     * Nimmt logrotate oder ein anderer Prozess die Datei weg, gelten für die neue wieder
+     * die eingestellten Rechte und nicht die umask.
+     */
+    public function test_recreated_log_file_keeps_configured_permissions(): void {
+        $logger = new FileLogger($this->testLogFile, LogLevel::DEBUG, enableDeduplication: false, filePermissions: 0640);
+        unlink($this->testLogFile);
+        $oldMask = umask(0);
+
+        try {
+            $logger->info('nach dem Wegnehmen');
+        } finally {
+            umask($oldMask);
+        }
+
+        clearstatcache(true, $this->testLogFile);
+        $this->assertSame('0640', sprintf('%04o', fileperms($this->testLogFile) & 0777));
+        $this->assertStringStartsWith("\xEF\xBB\xBF", (string) file_get_contents($this->testLogFile));
+    }
+
+    /**
+     * Lässt sich die volle Datei nicht umbenennen (Verzeichnis gehört einem anderen), wird
+     * weiter in sie geschrieben, statt jeden log()-Aufruf scheitern zu lassen.
+     */
+    public function test_failed_rotation_keeps_writing_to_the_existing_file(): void {
+        $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rotro_' . uniqid();
+        mkdir($dir);
+        $logFile = $dir . DIRECTORY_SEPARATOR . 'app.log';
+        file_put_contents($logFile, str_repeat('x', 300) . PHP_EOL);
+        chmod($dir, 0500);
+        if (is_writable($dir)) {
+            chmod($dir, 0700);
+            unlink($logFile);
+            rmdir($dir);
+            $this->markTestSkipped('Das Verzeichnis bleibt beschreibbar (Lauf als root).');
+        }
+
+        try {
+            $logger = new FileLogger($logFile, LogLevel::DEBUG, false, 200, true, false);
+            $logger->info('erste Zeile');
+            $logger->info('zweite Zeile');
+
+            $content = (string) file_get_contents($logFile);
+            $this->assertStringContainsString('erste Zeile', $content);
+            $this->assertStringContainsString('zweite Zeile', $content);
+        } finally {
+            chmod($dir, 0700);
+            array_map('unlink', glob($dir . DIRECTORY_SEPARATOR . '*') ?: []);
+            rmdir($dir);
         }
     }
 }
