@@ -566,6 +566,17 @@ such as `db_password`, `mfaSecretKey` or `webhook_secret`. Booleans (`password_r
 (`token_type`, `password_length`) stay readable. `ErrorLog` applies the same rule before it inserts `{placeholder}`
 values into the message. Secrets written directly into the message text are not recognised - see the next section.
 
+A logger from outside this package (Laravel, Monolog, any PSR-3 logger in the `LoggerRegistry`) does neither masking nor
+control character filtering. `ErrorLog` and `ErrorHandler` therefore do both before they hand an entry over:
+
+- Secrets in the context are masked by the same rule. The context stays an array and objects stay the same objects, so
+  the framework can still format an exception under the key `exception`. Text inside objects is not touched.
+- Line breaks and other control characters are removed from the message.
+- Line breaks in context strings are written out as `\n`: Laravel's formatter would otherwise turn them into real line
+  breaks, and a value could forge a log line. The lines of a stack trace (`#0 …`, `#1 …`) keep their breaks.
+
+Entries you send to such a logger yourself do not pass through here; use `LoggerAbstract::sanitizeFor()` for them.
+
 ### Filtering Log Text
 
 `LogFilter` takes one closure for the whole process. It receives text and returns text, e.g. to shorten names or
@@ -731,6 +742,15 @@ Daniel Jörg Schuppelius
 This is a personal toolkit for Daniel Schuppelius's projects. For bugs or feature requests, please open an issue.
 
 ## Versions
+
+### Next version — Redaction for third-party loggers
+
+- `ErrorLog` and `ErrorHandler` mask secrets and filter control characters before they pass an entry to a logger from
+  outside this package (Laravel bridge, Monolog); so far only the loggers of this package did. See
+  [Redaction of Secrets](#redaction-of-secrets). Visible in the log: `[redacted]` instead of the value, messages on one
+  line, `\n` in context strings.
+- Without a logger, the messages of `ErrorLog` and `ErrorHandler` in `error_log`, STDERR and syslog stay on one line, too.
+- New `LoggerAbstract::sanitizeFor()`.
 
 ### 2.8.2 — Missing program is null on PHP 8.2 as well
 

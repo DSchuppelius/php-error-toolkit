@@ -13,6 +13,7 @@ declare(strict_types=1);
 namespace ERRORToolkit;
 
 use ErrorException;
+use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
 use ERRORToolkit\Helper\ExceptionTrace;
 use Psr\Log\{LogLevel, LoggerInterface};
 use Throwable;
@@ -299,7 +300,7 @@ class ErrorHandler {
 
         // Logger flushen (Deduplizierung auflösen)
         $logger = $this->getLogger();
-        if ($logger instanceof \ERRORToolkit\Contracts\Abstracts\LoggerAbstract) {
+        if ($logger instanceof LoggerAbstract) {
             try {
                 $logger->flushDuplicates();
             } catch (Throwable) {
@@ -353,21 +354,26 @@ class ErrorHandler {
 
         if ($logger !== null) {
             try {
-                $logger->log($level, $message, $context);
+                $logger->log($level, ...LoggerAbstract::sanitizeFor($logger, $message, $context));
                 $logged = true;
             } catch (Throwable $e) {
                 // Ein Logger, der selbst scheitert, darf den gemeldeten Fehler nicht verdecken
-                error_log(sprintf('[%s] %s: %s', strtoupper(LogLevel::ERROR), get_class($e), LogFilter::apply($e->getMessage())));
+                error_log(sprintf('[%s] %s: %s', strtoupper(LogLevel::ERROR), get_class($e), self::fallbackText($e->getMessage())));
             }
         }
 
         if (!$logged) {
             // Absoluter Fallback: error_log()
-            error_log(sprintf('[%s] %s', strtoupper($level), LogFilter::apply($message)));
+            error_log(sprintf('[%s] %s', strtoupper($level), self::fallbackText($message)));
         }
 
         // Registrierte Listener für dieses Level benachrichtigen
         $this->notifyListeners($level, $message, $context);
+    }
+
+    /** Text für error_log(): gefiltert und ohne Umbrüche, die eine weitere Zeile vortäuschen. */
+    private static function fallbackText(string $message): string {
+        return LoggerAbstract::sanitizeFor(null, LogFilter::apply($message))[0];
     }
 
     /**
