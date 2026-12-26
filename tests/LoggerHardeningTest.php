@@ -12,11 +12,13 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
 use ERRORToolkit\{ErrorHandler, LoggerRegistry};
 use ERRORToolkit\Logger\{ConsoleLogger, FileLogger};
 use ERRORToolkit\Traits\ErrorLog;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\{InvalidArgumentException, LogLevel, LoggerInterface};
+use RuntimeException;
 
 class LoggerHardeningTest extends TestCase {
     private string $tempDir;
@@ -119,6 +121,53 @@ class LoggerHardeningTest extends TestCase {
         $output = self::readStream($stream);
         $this->assertStringContainsString('[-]:', $output);
         $this->assertStringNotContainsString(self::class, $output);
+    }
+
+    // --- Deduplizierung -----------------------------------------------------
+
+    /** Ein Eintrag, der nicht geschrieben wurde, ist kein Vorgänger: Der nächste gleiche wird versucht. */
+    public function test_entry_that_could_not_be_written_does_not_suppress_the_next_one(): void {
+        $logger = new class extends LoggerAbstract {
+            public bool $broken = true;
+
+            /** @var list<string> */
+            public array $lines = [];
+
+            protected function writeLog(string $logEntry, string $level): void {
+                if ($this->broken) {
+                    throw new RuntimeException('Datenträger voll');
+                }
+                $this->lines[] = $logEntry;
+            }
+        };
+
+        try {
+            $logger->error('Zahlung fehlgeschlagen');
+            $this->fail('Der Schreibfehler muss den Aufrufer erreichen');
+        } catch (RuntimeException) {
+            $logger->broken = false;
+        }
+        $logger->error('Zahlung fehlgeschlagen');
+        $this->assertCount(1, $logger->lines);
+
+        $logger->error('Zahlung fehlgeschlagen');
+        $logger->flushDuplicates();
+        $this->assertCount(2, $logger->lines);
+        $this->assertStringContainsString('Zahlung fehlgeschlagen (x1)', $logger->lines[1]);
+    }
+
+    // --- Steuerzeichen ------------------------------------------------------
+
+    /** U+0085, U+2028 und U+2029 brechen Zeilen um, U+009B leitet im Terminal eine Steuerfolge ein. */
+    public function test_unicode_control_characters_and_line_separators_are_removed(): void {
+        $stream = self::createStream();
+        $logger = new ConsoleLogger(LogLevel::DEBUG, enableDeduplication: false, stream: $stream);
+        $logger->error("a\u{2028}b\u{2029}c\u{85}d\u{9B}31m Straße – 5 € \u{A0}x\ty");
+        $logger->error("kein UTF-8 \x9B31m\x85 M\xFCller, abgeschnitten Straße \xC3");
+
+        $output = self::readStream($stream);
+        $this->assertStringContainsString("]: abcd31m Straße – 5 € \u{A0}x\ty", $output);
+        $this->assertStringContainsString("]: kein UTF-8 31m M\xFCller, abgeschnitten Straße \xC3", $output);
     }
 
     // --- B6: FileLogger-Archiv-Purge --------------------------------------

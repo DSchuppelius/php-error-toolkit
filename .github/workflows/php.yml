@@ -59,8 +59,18 @@ jobs:
     - name: Static analysis (PHPStan)
       run: composer run-script lint
 
+    # Alle Voraussetzungen stellt der Runner: ein uebersprungener Test ist ein Fehler.
     - name: Run test suite
-      run: composer run-script test
+      run: composer run-script test -- --fail-on-skipped --display-skipped
+
+    # Das Lock bleibt wegen PHP 8.2 bei Laravel 12, die Abnehmer der Bruecke
+    # laufen auf 13.
+    - name: Run Laravel bridge tests with Laravel 13
+      if: matrix.php-version == '8.5'
+      run: |
+        composer config platform.php 8.5.0
+        composer update illuminate/support illuminate/container --with illuminate/support:^13.0 --with illuminate/container:^13.0 --with-all-dependencies --no-progress --no-interaction
+        vendor/bin/phpunit tests/Laravel
 
   # Geheimnis-Suche: gitleaks prueft die Commits, die ein Push bzw. Pull Request
   # neu bringt. Die eigenen define()-Regeln stehen in .gitleaks.toml. Ohne

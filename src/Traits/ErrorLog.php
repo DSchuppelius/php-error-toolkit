@@ -17,7 +17,7 @@ use Closure;
 use ERRORToolkit\Contracts\Abstracts\LoggerAbstract;
 use ERRORToolkit\Helper\ExceptionTrace;
 use ERRORToolkit\{LogFilter, LoggerRegistry};
-use Psr\Log\{LogLevel, LoggerInterface};
+use Psr\Log\{InvalidArgumentException, LogLevel, LoggerInterface};
 use Throwable;
 
 /**
@@ -148,6 +148,9 @@ use Throwable;
 trait ErrorLog {
     protected static ?LoggerInterface $logger = null;
 
+    /** Ob diese Klasse einen gescheiterten Logger schon gemeldet hat (einmal je Prozess). */
+    private static bool $loggerFailureReported = false;
+
     /**
      * PSR-LogLevel für magische Methoden
      *
@@ -164,10 +167,29 @@ trait ErrorLog {
         'Emergency' => LogLevel::EMERGENCY,
     ];
 
+    /**
+     * Übernimmt den Logger, den ein Objekt im Konstruktor bekommt. Er gilt für dessen Klasse,
+     * für andere nur, solange nichts eingerichtet ist: Sonst lenkte ein einzelner Client die
+     * Protokolle aller Klassen um und verdrängte den Resolver des Frameworks. Prozessweit
+     * setzt ihn setLogger().
+     */
     private function initializeLogger(?LoggerInterface $logger): void {
         if (!is_null($logger)) {
-            $this->setLogger($logger);
+            LoggerRegistry::offerLogger($logger);
+            self::holdClassLogger($logger);
         }
+    }
+
+    /** Merkt den Logger dieser Klasse; LoggerRegistry::resetLogger() nimmt ihn mit zurück. */
+    private static function holdClassLogger(LoggerInterface $logger): void {
+        if (self::$logger === $logger) {
+            return; // Entities geben denselben Logger je Objekt weiter
+        }
+
+        self::$logger = $logger;
+        LoggerRegistry::registerClassLogger(self::class, static function (): void {
+            self::$logger = null;
+        });
     }
 
     /**
@@ -201,13 +223,14 @@ trait ErrorLog {
     }
 
     /**
-     * Setzt einen PSR-3 kompatiblen Logger (global für statische Nutzung)
+     * Setzt einen PSR-3 kompatiblen Logger (global für statische Nutzung). Ohne Argument
+     * gibt die Klasse ihren Logger auf und folgt wieder der Registry.
      */
     public static function setLogger(?LoggerInterface $logger = null): void {
         if (is_null($logger)) {
-            self::$logger = LoggerRegistry::getLogger();
+            self::$logger = null;
         } else {
-            self::$logger = $logger;
+            self::holdClassLogger($logger);
             LoggerRegistry::setLogger($logger);
         }
     }
@@ -219,26 +242,41 @@ trait ErrorLog {
      * die Registry cached selbst, und ein hier eingefrorener Logger würde
      * einen späteren Registry-Wechsel (z. B. neue Framework-App-Instanz im
      * selben Prozess: PHPUnit, Octane, Queue-Worker) überleben und gegen den
-     * toten Container loggen. Nur ein explizit via setLogger() gesetzter
-     * Logger bleibt in self::$logger bestehen.
+     * toten Container loggen. Nur ein explizit via setLogger() oder im
+     * Konstruktor gesetzter Logger bleibt in self::$logger bestehen.
      *
      * @param array<string, mixed> $context
      */
     private static function logInternal(string $level, string $message, array $context = []): void {
-        // Erst maskieren, dann einsetzen: In der fertigen Nachricht findet kein Logger mehr
-        // heraus, welcher Teil unter einem geheimen Schlüssel stand
-        if ($context !== [] && str_contains($message, '{')) {
-            $message = LoggerAbstract::interpolate($message, LoggerAbstract::redactContext($context));
-        }
-
         $logger = self::$logger ?? LoggerRegistry::getLogger();
 
-        if ($logger) {
-            [$message, $context] = LoggerAbstract::sanitizeFor($logger, $message, $context);
-            $logger->log($level, $message, $context);
-        } else {
-            self::logFallback($level, $message);
+        // Die eigenen Logger maskieren und setzen ein; vorab eingesetzt, geschähe es zweimal
+        $text = $message;
+        if (!$logger instanceof LoggerAbstract && $context !== [] && str_contains($message, '{')) {
+            // Erst maskieren, dann einsetzen: In der fertigen Nachricht findet kein Logger mehr
+            // heraus, welcher Teil unter einem geheimen Schlüssel stand
+            $redacted = LoggerAbstract::redactContext($context);
+            $text = LoggerAbstract::escapePlaceholders(LoggerAbstract::interpolate($message, $redacted), $redacted);
         }
+
+        if ($logger !== null) {
+            try {
+                $logger->log($level, ...LoggerAbstract::sanitizeFor($logger, $text, $context));
+
+                return;
+            } catch (InvalidArgumentException $e) {
+                throw $e; // unbekannte Stufe: ein Fehler des Aufrufers, kein Ausfall des Loggers
+            } catch (Throwable $e) {
+                // Ein Logger, der selbst scheitert (Datenträger voll), darf weder die Arbeit
+                // des Aufrufers abbrechen noch die Exception ersetzen, die er werfen will
+                if (!self::$loggerFailureReported) {
+                    self::$loggerFailureReported = true;
+                    self::logFallback(LogLevel::ERROR, sprintf('Logger gescheitert: %s: %s', get_class($e), $e->getMessage()));
+                }
+            }
+        }
+
+        self::logFallback($level, LoggerAbstract::interpolate($message, LoggerAbstract::redactContext($context)));
     }
 
     /**
@@ -354,7 +392,8 @@ trait ErrorLog {
             $exception->getLine()
         );
 
-        self::logInternal($level, $message, $context);
+        // Der Text der Exception ist keine Vorlage: "{file}" darin bleibt stehen
+        self::logInternal($level, LoggerAbstract::escapePlaceholders($message, $context), $context);
     }
 
     /**
@@ -576,11 +615,9 @@ trait ErrorLog {
         } catch (Throwable $e) {
             $duration = (hrtime(true) - $startTime) / 1_000_000;
 
-            self::logInternal(
-                LogLevel::ERROR,
-                sprintf("%s (failed after %.2f ms: %s)", $description, $duration, $e->getMessage()),
-                self::extractExceptionContext($e)
-            );
+            $message = sprintf("%s (failed after %.2f ms: %s)", $description, $duration, $e->getMessage());
+            $context = self::extractExceptionContext($e);
+            self::logInternal(LogLevel::ERROR, LoggerAbstract::escapePlaceholders($message, $context), $context);
 
             throw $e;
         }

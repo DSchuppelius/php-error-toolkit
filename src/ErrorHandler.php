@@ -221,8 +221,11 @@ class ErrorHandler {
      * Exception-Handler Callback für set_exception_handler().
      * Fängt nicht-gefangene Exceptions ab.
      * Beendet den Prozess mit Exit-Code 255 (wie PHP-Standard), wenn $exitOnException aktiv.
+     * Im Web lautet die Antwort 500, solange noch keine Header gesendet sind.
      */
     public function handleException(Throwable $exception): void {
+        $this->sendErrorStatus(); // vor dem Protokollieren: Ein Logger, der ausgibt, schickt die Header ab
+
         $this->log(LogLevel::CRITICAL, sprintf(
             'Nicht-gefangene Exception: %s: %s in %s:%d',
             get_class($exception),
@@ -243,6 +246,23 @@ class ErrorHandler {
             $this->writeToStderr(LogFilter::apply(ExceptionTrace::describe($exception)));
             exit(255);
             // @codeCoverageIgnoreEnd
+        }
+    }
+
+    /**
+     * PHP selbst beantwortet eine ungefangene Exception mit 500, ein registrierter Handler
+     * schaltet das ab: Der Absturz käme als leere Erfolgsseite an. Nur der Status -
+     * Einzelheiten gehören nicht an den Browser. Eine nicht registrierte Instanz ruft das
+     * Framework, das seine Antwort selbst bestimmt.
+     */
+    private function sendErrorStatus(): void {
+        if (PHP_SAPI === 'cli' || headers_sent() || !($this->registered || $this->exitOnException)) {
+            return;
+        }
+
+        $status = http_response_code();
+        if (!is_int($status) || $status < 400) {
+            http_response_code(500);
         }
     }
 
@@ -354,7 +374,9 @@ class ErrorHandler {
 
         if ($logger !== null) {
             try {
-                $logger->log($level, ...LoggerAbstract::sanitizeFor($logger, $message, $context));
+                // Der Fehlertext ist keine Vorlage: "{file}" darin bleibt stehen
+                $text = LoggerAbstract::escapePlaceholders($message, $context);
+                $logger->log($level, ...LoggerAbstract::sanitizeFor($logger, $text, $context));
                 $logged = true;
             } catch (Throwable $e) {
                 // Ein Logger, der selbst scheitert, darf den gemeldeten Fehler nicht verdecken

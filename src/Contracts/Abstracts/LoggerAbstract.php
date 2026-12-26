@@ -353,6 +353,7 @@ abstract class LoggerAbstract implements LoggerInterface {
         // beim nächsten anderen Eintrag bzw. Flush als "(xN)" zusammengefasst.
         // So entsteht keine Ausgabe-Latenz (tail -f, Queue-Worker).
         $caller = null;
+        $currentKey = null;
 
         if ($this->deduplicationEnabled) {
             $currentKey = $this->createLogKey($level, $message, $context);
@@ -366,10 +367,17 @@ abstract class LoggerAbstract implements LoggerInterface {
             // Anderer Eintrag: ggf. Wiederholungs-Zusammenfassung ausgeben
             $this->flushDuplicates();
 
-            // Aktuellen Eintrag für die Duplikat-Erkennung merken; den Caller
-            // jetzt festhalten, damit die (xN)-Summary die Quelle des ersten
-            // Auftretens zeigt und nicht den Auslöser des späteren Flush
             $caller = $this->resolveCaller();
+        }
+
+        $logEntry = $this->generateLogEntry($level, $message, $context, $caller);
+        $this->writeLog($logEntry, $level);
+
+        if ($currentKey !== null) {
+            // Erst nach dem Schreiben merken: Ein gescheiterter Eintrag darf den nächsten
+            // gleichen nicht unterdrücken. Der Caller wird mit festgehalten, damit die
+            // (xN)-Summary die Quelle des ersten Auftretens zeigt und nicht den Auslöser
+            // des späteren Flush
             $this->lastLogKey = $currentKey;
             $this->lastLevel = $level;
             $this->lastMessage = (string) $message;
@@ -377,9 +385,6 @@ abstract class LoggerAbstract implements LoggerInterface {
             $this->lastCaller = $caller;
             $this->duplicateCount = 0;
         }
-
-        $logEntry = $this->generateLogEntry($level, $message, $context, $caller);
-        $this->writeLog($logEntry, $level);
     }
 
     /**
@@ -397,6 +402,7 @@ abstract class LoggerAbstract implements LoggerInterface {
 
         /** @var array<string, mixed> $context */
         $context = LogFilter::applyToContext($context);
+        $message = self::escapePlaceholders($message, $context);
         if ($includeMessageHex) {
             $context[self::CONTEXT_KEY_MESSAGE_HEX] = true;
         }
@@ -515,9 +521,9 @@ abstract class LoggerAbstract implements LoggerInterface {
      * Zeilen einer Aufrufspur ("#3 …") bleiben sie: Damit beginnt kein Protokolleintrag.
      */
     private static function sanitizeContextText(string $text): string {
-        $text = preg_replace('/(?>\r\n|\r|\n)(?!#\d+ )/', '\\\\n', $text) ?? $text;
+        $text = preg_replace(['/(?>\r\n|\r|\n)(?!#\d+ )/', '/\xC2\x85|\xE2\x80[\xA8\xA9]/'], '\\\\n', $text) ?? $text;
 
-        return preg_replace('/[\x00-\x08\x0B-\x1F\x7F]/', '', $text) ?? $text;
+        return self::removeUnicodeControls(preg_replace('/[\x00-\x08\x0B-\x1F\x7F]/', '', $text) ?? $text);
     }
 
     /**
@@ -558,13 +564,28 @@ abstract class LoggerAbstract implements LoggerInterface {
     }
 
     /**
-     * Entfernt CR/LF und C0/DEL-Steuerzeichen (außer Tab) aus dem interpolierten
-     * Nachrichtentext, um Log-Injection/Log-Forging und ANSI-Escape-Manipulation
-     * des Operator-Terminals zu verhindern. Die strukturellen Zeilenumbrüche des
-     * Loggers (Hex-Modus) werden erst danach ergänzt und bleiben erhalten.
+     * Entfernt CR/LF, C0/DEL-Steuerzeichen (außer Tab), C1-Steuerzeichen und die
+     * Unicode-Zeilentrenner aus dem interpolierten Nachrichtentext, um
+     * Log-Injection/Log-Forging und ANSI-Escape-Manipulation des Operator-Terminals
+     * zu verhindern. Die strukturellen Zeilenumbrüche des Loggers (Hex-Modus) werden
+     * erst danach ergänzt und bleiben erhalten.
      */
     protected static function sanitizeControlCharacters(string $text): string {
-        return preg_replace('/[\x00-\x08\x0A-\x1F\x7F]/', '', $text) ?? $text;
+        return self::removeUnicodeControls(preg_replace('/[\x00-\x08\x0A-\x1F\x7F]/', '', $text) ?? $text);
+    }
+
+    /**
+     * Entfernt U+0080-U+009F (darin NEL als Umbruch und CSI als Beginn einer Steuerfolge),
+     * U+2028 und U+2029. Byteweise statt mit /u, das an ungültigem UTF-8 ganz scheitert: Die
+     * übrigen gültigen Folgen werden übersprungen, einzelne Bytes 80-9F (dieselben Zeichen in
+     * ISO-8859-1) fallen weg.
+     */
+    protected static function removeUnicodeControls(string $text): string {
+        $pattern = '/\xC2[\x80-\x9F]|\xE2\x80[\xA8\xA9]'
+            . '|(?:[\xC2-\xDF][\x80-\xBF]|[\xE0-\xEF][\x80-\xBF]{2}|[\xF0-\xF4][\x80-\xBF]{3})(*SKIP)(*FAIL)'
+            . '|[\x80-\x9F]/';
+
+        return preg_replace($pattern, '', $text) ?? $text;
     }
 
     /**
@@ -579,6 +600,35 @@ abstract class LoggerAbstract implements LoggerInterface {
             return $message;
         }
 
+        return strtr($message, self::placeholderValues($context));
+    }
+
+    /**
+     * Fertiger Text für einen Logger, der noch einmal Platzhalter einsetzt (Monolog mit
+     * PsrLogMessageProcessor, Laravel mit replace_placeholders). Ein "{key}", das aus einem
+     * Wert oder dem Text einer Exception stammt, würde dort durch den gleichnamigen
+     * Kontextwert ersetzt; als "{ key }" bleibt es stehen.
+     *
+     * @param array<array-key, mixed> $context
+     */
+    public static function escapePlaceholders(string $message, array $context): string {
+        if ($context === [] || !str_contains($message, '{')) {
+            return $message;
+        }
+
+        $escape = [];
+        foreach (array_keys(self::placeholderValues($context)) as $placeholder) {
+            $escape[$placeholder] = '{ ' . substr($placeholder, 1, -1) . ' }';
+        }
+
+        return strtr($message, $escape);
+    }
+
+    /**
+     * @param array<array-key, mixed> $context
+     * @return array<string, string> "{key}" => Text
+     */
+    private static function placeholderValues(array $context): array {
         $replace = [];
         foreach ($context as $key => $val) {
             if (is_string($key) && !str_starts_with($key, '_')) {
@@ -594,7 +644,7 @@ abstract class LoggerAbstract implements LoggerInterface {
             }
         }
 
-        return strtr($message, $replace);
+        return $replace;
     }
 
     /**

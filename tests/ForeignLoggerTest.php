@@ -13,7 +13,7 @@ declare(strict_types=1);
 namespace Tests;
 
 use ArrayObject;
-use ERRORToolkit\{ErrorHandler, LoggerRegistry};
+use ERRORToolkit\{ErrorHandler, LogFilter, LoggerRegistry};
 use ERRORToolkit\Logger\ConsoleLogger;
 use ERRORToolkit\Traits\ErrorLog;
 use PHPUnit\Framework\TestCase;
@@ -169,6 +169,63 @@ class ForeignLoggerTest extends TestCase {
         $this->assertCount(2, $lines);
     }
 
+    /**
+     * Monolog setzt Platzhalter selbst noch einmal ein. "{internal}" aus einem Wert (Dateiname,
+     * Antwort eines Dienstes) darf dort nicht durch einen anderen Kontextwert ersetzt werden.
+     */
+    public function test_a_placeholder_inside_a_value_is_not_replaced_by_another_value(): void {
+        $context = ['name' => '{internal}', 'internal' => 'INTERNAL-VALUE'];
+        $exception = new RuntimeException('Vorlage {line} fehlt');
+
+        ForeignLoggerConsumer::logError('Upload {name} {unknown}', $context);
+        $this->assertSame('Upload { internal } {unknown}', $this->lastEntryInterpolatedAgain());
+        ForeignLoggerConsumer::logException($exception);
+        $this->assertStringContainsString('Vorlage { line } fehlt', $this->lastEntryInterpolatedAgain());
+        ErrorHandler::createUnregistered()->handleException($exception);
+        $this->assertStringContainsString('Vorlage { line } fehlt', $this->lastEntryInterpolatedAgain());
+    }
+
+    /** Der Kontext der letzten Zeile noch einmal eingesetzt, wie es der PsrLogMessageProcessor tut. */
+    private function lastEntryInterpolatedAgain(): string {
+        [, $message, $context] = $this->lastEntry();
+        foreach ($context as $key => $value) {
+            $message = str_replace('{' . $key . '}', is_scalar($value) ? (string) $value : '[object]', $message);
+        }
+
+        return $message;
+    }
+
+    public function test_own_loggers_insert_each_value_once(): void {
+        $stream = fopen('php://memory', 'r+');
+        $this->assertNotFalse($stream);
+        LoggerRegistry::setLogger(new ConsoleLogger(LogLevel::DEBUG, false, $stream));
+        $context = ['name' => '{internal}', 'internal' => 'INTERNAL-VALUE'];
+
+        ForeignLoggerConsumer::logError('Upload {name}', $context);
+        LogFilter::set(static fn (string $text): string => $text);
+        try {
+            ForeignLoggerConsumer::logError('Mit Filter {name}', $context);
+        } finally {
+            LogFilter::set(null);
+        }
+        ForeignLoggerConsumer::logException(new RuntimeException('Vorlage {line} fehlt'));
+        ErrorHandler::createUnregistered()->handleException(new RuntimeException('Datei {file} fehlt'));
+        rewind($stream);
+        $output = (string) stream_get_contents($stream);
+
+        $this->assertStringContainsString(']: Upload {internal} {', $output);
+        $this->assertStringContainsString(']: Mit Filter { internal } {', $output);
+        $this->assertStringContainsString('RuntimeException: Vorlage { line } fehlt in ', $output);
+        $this->assertStringContainsString('RuntimeException: Datei { file } fehlt in ', $output);
+    }
+
+    /** U+0085, U+2028 und U+2029 brechen in manchen Anzeigen um wie "\n". */
+    public function test_unicode_line_separators_in_context_texts_are_written_out(): void {
+        ForeignLoggerConsumer::logError("a\u{2028}b", ['body' => "a\u{2028}b\u{85}c\u{9B}31m Straße €"]);
+
+        $this->assertSame([LogLevel::ERROR, 'ab', ['body' => 'a\nb\nc31m Straße €']], $this->lastEntry());
+    }
+
     /** Die eigenen Logger erledigen beides selbst und bekommen Nachricht und Kontext wie gemeldet. */
     public function test_own_loggers_receive_the_entry_unchanged(): void {
         $stream = fopen('php://memory', 'r+');
@@ -184,10 +241,10 @@ class ForeignLoggerTest extends TestCase {
         };
         LoggerRegistry::setLogger($logger);
 
-        ForeignLoggerConsumer::logError("a\nb", ['token' => 'SECRET']);
+        ForeignLoggerConsumer::logError("a\nb {token}", ['token' => 'SECRET']);
         rewind($stream);
 
-        $this->assertSame(["a\nb", ['token' => 'SECRET']], $logger->received);
-        $this->assertStringContainsString('ab {"token":"[redacted]"}', (string) stream_get_contents($stream));
+        $this->assertSame(["a\nb {token}", ['token' => 'SECRET']], $logger->received);
+        $this->assertStringContainsString('ab [redacted] {"token":"[redacted]"}', (string) stream_get_contents($stream));
     }
 }

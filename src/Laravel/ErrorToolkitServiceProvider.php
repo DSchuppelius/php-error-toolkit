@@ -17,6 +17,7 @@ use Illuminate\Container\Container;
 use Illuminate\Support\ServiceProvider;
 use Psr\Log\LoggerInterface;
 use Throwable;
+use WeakReference;
 
 /**
  * Optional Laravel bridge (auto-discovered via composer extra).
@@ -29,26 +30,32 @@ use Throwable;
  * The target channel is configurable via config/error-toolkit.php
  * ('channel', ENV ERROR_TOOLKIT_LOG_CHANNEL); null uses the default
  * channel. An explicitly set LoggerRegistry::setLogger() always wins over
- * the lazy resolver.
+ * the lazy resolver; it lasts until another application instance registers
+ * this provider in the same process.
  */
 class ErrorToolkitServiceProvider extends ServiceProvider {
+    /** @var WeakReference<object>|null Application this provider was last registered for */
+    private static ?WeakReference $application = null;
+
     public function register(): void {
         $this->mergeConfigFrom(__DIR__ . '/../../config/error-toolkit.php', 'error-toolkit');
+
+        // The registry is static and outlives the application instance (same PHP
+        // process, new app: every PHPUnit feature test). A logger set explicitly
+        // for the previous app would keep resolving config/channels against that
+        // dead container ("Target class [config] does not exist"). It goes here
+        // and not in boot(): whatever the providers of the new app set in their
+        // register() must stay.
+        if (self::$application !== null && self::$application->get() !== $this->app) {
+            LoggerRegistry::forgetLogger();
+        }
+        self::$application = WeakReference::create($this->app);
     }
 
     public function boot(): void {
         $this->publishes([
             __DIR__ . '/../../config/error-toolkit.php' => $this->app->basePath('config/error-toolkit.php'),
         ], 'error-toolkit-config');
-
-        // The registry caches the resolved logger in a static property that
-        // outlives the application instance (same PHP process, new app: every
-        // PHPUnit feature test, Octane worker, queue restart). A logger
-        // resolved for a previous, already-flushed app would keep resolving
-        // config/channels against that dead container ("Target class [config]
-        // does not exist"). Booting on a fresh app therefore discards any
-        // previously cached logger/resolver before registering its own.
-        LoggerRegistry::resetLogger();
 
         // The resolver must not capture $this->app: the closure outlives the
         // booting application (static registry), and the NEXT log call may

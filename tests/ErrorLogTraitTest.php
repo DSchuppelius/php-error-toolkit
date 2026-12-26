@@ -19,8 +19,9 @@ use ERRORToolkit\Traits\ErrorLog;
 use Exception;
 use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
-use Psr\Log\LogLevel;
+use Psr\Log\{AbstractLogger, LogLevel, LoggerInterface, NullLogger};
 use RuntimeException;
+use Stringable;
 
 /**
  * Testklasse die das ErrorLog Trait verwendet
@@ -42,6 +43,20 @@ class ErrorLogFallbackTestClass {
  * wird nie explizit gesetzt, damit logInternal() immer über die Registry geht.
  */
 class ErrorLogRegistrySwitchTestClass {
+    use ErrorLog;
+}
+
+/** Eigene Fixture: bekommt ihren Logger wie ein API-Client im Konstruktor. */
+class ErrorLogConstructorTestClass {
+    use ErrorLog;
+
+    public function __construct(?LoggerInterface $logger = null) {
+        $this->initializeLogger($logger);
+    }
+}
+
+/** Eigene Fixture: Je Klasse wird ein gescheiterter Logger nur einmal gemeldet. */
+class ErrorLogBrokenLoggerTestClass {
     use ErrorLog;
 }
 
@@ -1017,5 +1032,97 @@ class ErrorLogTraitTest extends TestCase {
         $this->assertStringContainsString('first message', $outputA);
         $this->assertStringNotContainsString('second message', $outputA);
         $this->assertStringContainsString('second message', $outputB);
+    }
+
+    /**
+     * Test: Ein Logger, der einem einzelnen Objekt mitgegeben wird, gilt für dessen
+     * Klasse. Der prozessweite Logger (oder der Resolver des Frameworks) bleibt.
+     */
+    public function test_logger_given_to_an_object_does_not_replace_the_process_wide_logger(): void {
+        $processWide = new NullLogger;
+        $own = new NullLogger;
+        LoggerRegistry::resetLogger();
+        LoggerRegistry::setLoggerResolver(static fn (): LoggerInterface => $processWide);
+
+        new ErrorLogConstructorTestClass($own);
+        new ErrorLogConstructorTestClass;
+
+        $this->assertSame($own, ErrorLogConstructorTestClass::getLogger());
+        $this->assertSame($processWide, LoggerRegistry::getLogger());
+        $this->assertSame($processWide, ErrorLogRegistrySwitchTestClass::getLogger());
+    }
+
+    /**
+     * Test: Ist sonst nichts eingerichtet, protokollieren auch die Klassen, die den Logger
+     * nicht selbst bekommen (die HTTP-Exceptions eines Clients), in den Logger des Objekts.
+     */
+    public function test_logger_given_to_an_object_serves_other_classes_only_as_a_last_resort(): void {
+        $own = new NullLogger;
+        LoggerRegistry::resetLogger();
+        new ErrorLogConstructorTestClass($own);
+        $this->assertSame($own, ErrorLogRegistrySwitchTestClass::getLogger());
+
+        $resolved = new NullLogger;
+        LoggerRegistry::setLoggerResolver(static fn (): LoggerInterface => $resolved);
+        $this->assertSame($resolved, ErrorLogRegistrySwitchTestClass::getLogger());
+
+        LoggerRegistry::resetLogger();
+        $this->assertNull(ErrorLogRegistrySwitchTestClass::getLogger());
+    }
+
+    /** Test: resetLogger() nimmt auch die Logger zurück, die Klassen für sich gesetzt haben. */
+    public function test_reset_also_drops_the_loggers_of_single_classes(): void {
+        new ErrorLogConstructorTestClass(new NullLogger);
+        $this->assertTrue(ErrorLogConstructorTestClass::hasLogger());
+
+        LoggerRegistry::resetLogger();
+        $this->assertNull(ErrorLogConstructorTestClass::getLogger());
+        $this->assertNull(ErrorLogTestClass::getLogger());
+    }
+
+    /** Test: setLogger() ohne Argument folgt der Registry, statt ihren jetzigen Logger festzuhalten. */
+    public function test_set_logger_without_argument_follows_the_registry(): void {
+        ErrorLogTestClass::setLogger();
+        $next = new NullLogger;
+        LoggerRegistry::setLogger($next);
+
+        $this->assertSame($next, ErrorLogTestClass::getLogger());
+    }
+
+    /**
+     * Test: Scheitert der Logger selbst, läuft der Aufrufer weiter und bekommt die
+     * Exception, die er angefordert hat; der Eintrag geht in den Rückfall.
+     */
+    public function test_failing_logger_does_not_replace_the_requested_exception(): void {
+        ErrorLogBrokenLoggerTestClass::setLogger(new class extends AbstractLogger {
+            /** @param array<array-key, mixed> $context */
+            public function log($level, string|Stringable $message, array $context = []): void {
+                throw new RuntimeException('Datenträger voll');
+            }
+        });
+        $logFile = tempnam(sys_get_temp_dir(), 'etk_fallback_');
+        $this->assertNotFalse($logFile);
+        ini_set('error_log', $logFile);
+
+        try {
+            ErrorLogBrokenLoggerTestClass::logInfo('nur für den Logger');
+            ErrorLogBrokenLoggerTestClass::logErrorAndThrow(InvalidArgumentException::class, 'Betrag {amount} fehlt', ['amount' => 5]);
+        } catch (InvalidArgumentException $e) {
+            $this->assertSame('Betrag {amount} fehlt', $e->getMessage());
+        } finally {
+            ini_restore('error_log');
+            $lines = file($logFile, FILE_IGNORE_NEW_LINES) ?: [];
+            @unlink($logFile);
+        }
+
+        $this->assertCount(2, $lines);
+        $this->assertStringContainsString('RuntimeException: Datenträger voll', $lines[0]);
+        $this->assertStringContainsString('Betrag 5 fehlt', $lines[1]);
+    }
+
+    /** Test: Eine unbekannte Stufe ist ein Fehler des Aufrufers und wird weiter geworfen (PSR-3). */
+    public function test_unknown_level_still_reaches_the_caller(): void {
+        $this->expectException(\Psr\Log\InvalidArgumentException::class);
+        ErrorLogTestClass::logException(new RuntimeException('x'), 'verbose');
     }
 }
