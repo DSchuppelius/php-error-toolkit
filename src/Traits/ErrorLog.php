@@ -234,6 +234,7 @@ trait ErrorLog {
         $logger = self::$logger ?? LoggerRegistry::getLogger();
 
         if ($logger) {
+            [$message, $context] = LoggerAbstract::sanitizeFor($logger, $message, $context);
             $logger->log($level, $message, $context);
         } else {
             self::logFallback($level, $message);
@@ -265,7 +266,7 @@ trait ErrorLog {
         if (LogFilter::isRunning()) {
             return;
         }
-        $message = LogFilter::apply($message);
+        [$message] = LoggerAbstract::sanitizeFor(null, LogFilter::apply($message));
 
         $caller = LoggerAbstract::getExternalCaller();
         $callerString = $caller['class'] !== null ? "{$caller['class']}::{$caller['function']}()" : $caller['function'];

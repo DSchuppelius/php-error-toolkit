@@ -25,9 +25,10 @@ abstract class LoggerAbstract implements LoggerInterface {
      * Kontext-Schlüssel, deren Werte vor dem Schreiben einer Log-Zeile maskiert
      * werden; verglichen ohne Groß/Klein und ohne Trennzeichen (api_key, API-Key,
      * apiKey). Zusammensetzungen (db_password, mfaSecretKey) erkennt
-     * {@see self::isSensitiveKey()}. Defense-in-depth: greift für jeden Logger und
-     * jede Kontext-Quelle, damit Secrets (Tokens, Authorization/Set-Cookie-Header,
-     * Passwörter) nicht in die Log-Datei serialisiert werden.
+     * {@see self::isSensitiveKey()}. Defense-in-depth: greift für jeden Logger dieses
+     * Pakets und jede Kontext-Quelle, damit Secrets (Tokens, Authorization/Set-Cookie-Header,
+     * Passwörter) nicht in die Log-Datei serialisiert werden. Was der ErrorLog-Trait und der
+     * ErrorHandler an fremde Logger geben, läuft vorher durch {@see self::sanitizeFor()}.
      */
     protected const SENSITIVE_CONTEXT_KEYS = [
         'authorization', 'proxy-authorization', 'cookie', 'set-cookie', 'www-authenticate',
@@ -472,6 +473,51 @@ abstract class LoggerAbstract implements LoggerInterface {
      */
     public static function redactContext(array $context): array {
         return static::redactSensitiveContext($context);
+    }
+
+    /**
+     * Nachricht und Kontext so, wie $logger sie bekommen darf. Die Logger dieses Pakets schwärzen
+     * und bereinigen selbst und erhalten beides unverändert. Für jeden anderen (Laravel, Monolog;
+     * null = Rückfall ohne Logger) geschieht es hier. Arrays bleiben Arrays, Objekte bleiben
+     * dieselben Objekte: Eine Exception formatiert das Framework.
+     *
+     * @param array<array-key, mixed> $context
+     * @return array{0: string, 1: array<array-key, mixed>}
+     */
+    public static function sanitizeFor(?LoggerInterface $logger, string $message, array $context = []): array {
+        if ($logger instanceof self) {
+            return [$message, $context];
+        }
+
+        return [self::sanitizeControlCharacters($message), self::sanitizeContextTexts(static::redactSensitiveContext($context))];
+    }
+
+    /**
+     * @param array<array-key, mixed> $context
+     * @return array<array-key, mixed>
+     */
+    private static function sanitizeContextTexts(array $context): array {
+        $sanitized = [];
+        foreach ($context as $key => $value) {
+            $sanitized[is_string($key) ? self::sanitizeContextText($key) : $key] = match (true) {
+                is_string($value) => self::sanitizeContextText($value),
+                is_array($value) => self::sanitizeContextTexts($value),
+                default => $value,
+            };
+        }
+
+        return $sanitized;
+    }
+
+    /**
+     * Laravels Formatter macht aus dem "\n" im Kontext-JSON wieder einen echten Umbruch, ein Wert
+     * könnte so eine Protokollzeile vortäuschen. Umbrüche stehen deshalb als \n im Text. Vor den
+     * Zeilen einer Aufrufspur ("#3 …") bleiben sie: Damit beginnt kein Protokolleintrag.
+     */
+    private static function sanitizeContextText(string $text): string {
+        $text = preg_replace('/(?>\r\n|\r|\n)(?!#\d+ )/', '\\\\n', $text) ?? $text;
+
+        return preg_replace('/[\x00-\x08\x0B-\x1F\x7F]/', '', $text) ?? $text;
     }
 
     /**
