@@ -53,7 +53,7 @@ class FileLogger extends LoggerAbstract {
         }
 
         $this->logFile = $logFile;
-        $this->maxFileSize = $maxFileSize;
+        $this->setMaxFileSize($maxFileSize);
         $this->rotateLogs = $rotateLogs;
         $this->filePermissions = $filePermissions;
         $this->writeBom = $writeBom;
@@ -167,7 +167,7 @@ class FileLogger extends LoggerAbstract {
      * (das BOM kommt nur in eine leere Datei).
      */
     private function createLogFile(): bool {
-        $handle = @fopen($this->logFile, 'c');
+        $handle = $this->openLogFile('c');
         if ($handle === false) {
             return false;
         }
@@ -183,37 +183,62 @@ class FileLogger extends LoggerAbstract {
         return true;
     }
 
+    /**
+     * Öffnet die Logdatei. Entsteht sie dabei - ein anderer Prozess kann sie jederzeit
+     * wegrotieren -, dann gleich mit den eingestellten Rechten statt mit denen der umask.
+     * Unter ZTS bleibt es bei der umask: Sie gilt für alle Threads des Prozesses.
+     *
+     * @return resource|false
+     */
+    private function openLogFile(string $mode) {
+        if (PHP_ZTS) {
+            return @fopen($this->logFile, $mode);
+        }
+
+        $umask = umask(~$this->filePermissions & 0777);
+        try {
+            return @fopen($this->logFile, $mode);
+        } finally {
+            umask($umask);
+        }
+    }
+
+    /** Hängt unter exklusivem Lock an (prozesssicher); false auch, wenn nicht alles Platz fand. */
+    private function appendToLogFile(string $text): bool {
+        $handle = $this->openLogFile('a');
+        if ($handle === false) {
+            return false;
+        }
+
+        try {
+            return @flock($handle, LOCK_EX) && @fwrite($handle, $text) === strlen($text);
+        } finally {
+            fclose($handle);
+        }
+    }
+
     protected function writeLog(string $logEntry, string $level): void {
         $logEntry .= PHP_EOL;
 
         // Log-Eintrag in UTF-8 umwandeln (nur wenn nötig)
         if (!mb_check_encoding($logEntry, 'UTF-8')) {
-            $logEntry = mb_convert_encoding($logEntry, 'UTF-8', 'ISO-8859-1');
+            // Aus einzelnen Bytes 80-9F werden dabei erst Steuerzeichen
+            $logEntry = self::removeUnicodeControls(mb_convert_encoding($logEntry, 'UTF-8', 'ISO-8859-1'));
         }
 
         // Prüfen auf maximale Dateigröße (mit clearstatcache für aktuelle Werte)
         clearstatcache(true, $this->logFile);
         $size = @filesize($this->logFile);
         if ($size === false) {
-            // Von einem anderen Prozess oder logrotate weggenommen: mit unseren Rechten neu
-            // anlegen, sonst entschiede die umask des Anhängens
+            // Von einem anderen Prozess oder logrotate weggenommen: mit BOM und unseren
+            // Rechten neu anlegen
             $this->createLogFile();
         } elseif ($size >= $this->maxFileSize) {
             $this->rotateLogFile();
         }
 
-        // Datei mit exklusivem Lock schreiben (atomar, prozesssicher)
-        $written = @file_put_contents($this->logFile, $logEntry, FILE_APPEND | LOCK_EX);
-        if ($written === false) {
-            clearstatcache(true, $this->logFile);
-            // Datei existiert möglicherweise nicht mehr nach Rotation durch anderen Prozess
-            if (!file_exists($this->logFile)) {
-                $this->createLogFile();
-            }
-            $retried = @file_put_contents($this->logFile, $logEntry, FILE_APPEND | LOCK_EX);
-            if ($retried === false) {
-                $this->handleWriteError("Fehler beim Schreiben in die Logdatei");
-            }
+        if (!$this->appendToLogFile($logEntry)) {
+            $this->handleWriteError("Fehler beim Schreiben in die Logdatei");
         }
     }
 
@@ -221,7 +246,13 @@ class FileLogger extends LoggerAbstract {
         return $this->maxFileSize;
     }
 
+    /**
+     * Größe in Bytes, ab der rotiert wird. 0 oder weniger hieße: bei jedem Eintrag.
+     */
     public function setMaxFileSize(int $bytes): void {
+        if ($bytes < 1) {
+            throw new InvalidArgumentException('maxFileSize muss mindestens 1 sein.');
+        }
         $this->maxFileSize = $bytes;
     }
 
@@ -308,18 +339,47 @@ class FileLogger extends LoggerAbstract {
      * hohes Log-Volumen) würde ein reiner Zeitstempel-Name das vorherige Archiv
      * überschreiben und dessen Inhalt verlieren. Ein Zähler-Suffix macht den Namen
      * eindeutig. Läuft innerhalb des Rotations-Locks, daher kollisionsfrei.
+     *
+     * Gezählt wird ab dem höchsten vorhandenen Zähler: Ein gerade gelöschter, wieder
+     * vergebener Name sortierte das neueste Archiv vor die älteren.
      */
     private function uniqueArchiveName(): string {
-        $base = $this->logFile . '.' . date('Ymd_His');
-        $candidate = $base;
-        $counter = 1;
-
-        while (file_exists($candidate)) {
-            $candidate = $base . '_' . $counter;
-            $counter++;
+        $stamp = date('Ymd_His');
+        $counter = 0;
+        foreach ($this->archives() as $archive) {
+            if ($archive['stamp'] === $stamp) {
+                $counter = $archive['counter'] + 1;
+            }
         }
 
+        $base = $this->logFile . '.' . $stamp;
+        do {
+            $candidate = $counter === 0 ? $base : $base . '_' . $counter;
+            $counter++;
+        } while (file_exists($candidate));
+
         return $candidate;
+    }
+
+    /**
+     * Vorhandene Archive dieser Logdatei, älteste zuerst.
+     *
+     * @return list<array{file: string, stamp: string, counter: int}>
+     */
+    private function archives(): array {
+        $directory = dirname($this->logFile);
+        $pattern = '/^' . preg_quote(basename($this->logFile), '/') . '\.(\d{8}_\d{6})(?:_(\d+))?$/D';
+
+        // Kein glob(): Klammern im Pfad wären dort ein Muster
+        $archives = [];
+        foreach (@scandir($directory) ?: [] as $name) {
+            if (preg_match($pattern, $name, $match) === 1) {
+                $archives[] = ['file' => $directory . DIRECTORY_SEPARATOR . $name, 'stamp' => $match[1], 'counter' => (int) ($match[2] ?? 0)];
+            }
+        }
+        usort($archives, static fn (array $a, array $b): int => [$a['stamp'], $a['counter']] <=> [$b['stamp'], $b['counter']]);
+
+        return $archives;
     }
 
     public function getMaxArchiveFiles(): ?int {
@@ -345,24 +405,9 @@ class FileLogger extends LoggerAbstract {
             return;
         }
 
-        $archives = glob($this->logFile . '.*');
-        if ($archives === false) {
-            return;
-        }
-
-        $archives = array_values(array_filter(
-            $archives,
-            fn (string $file): bool => preg_match('/\.\d{8}_\d{6}(?:_\d+)?$/', $file) === 1
-        ));
-
-        if (count($archives) <= $this->maxArchiveFiles) {
-            return;
-        }
-
-        sort($archives); // Zeitstempel-Suffix sortiert chronologisch
-
-        foreach (array_slice($archives, 0, count($archives) - $this->maxArchiveFiles) as $oldArchive) {
-            @unlink($oldArchive);
+        $archives = $this->archives();
+        foreach (array_slice($archives, 0, max(0, count($archives) - $this->maxArchiveFiles)) as $oldArchive) {
+            @unlink($oldArchive['file']);
         }
     }
 

@@ -34,7 +34,7 @@ composer require dschuppelius/php-error-toolkit
 
 ## Requirements
 
-- PHP 8.2 to 8.6
+- PHP 8.2 to 8.6 with the `mbstring` extension
 - PSR-3 Log Interface
 
 ## Quick Start
@@ -139,6 +139,12 @@ if (LoggerRegistry::hasLogger()) {
 // Reset when needed
 LoggerRegistry::resetLogger();
 ```
+
+`resetLogger()` drops the logger, a resolver set with `setLoggerResolver()` and the loggers that single classes hold
+through the `ErrorLog` trait. `forgetLogger()` does the same but keeps the resolver.
+
+With the Laravel bridge, a logger set with `setLogger()` wins over the log channel, also when a service provider sets it
+in `register()`. It lasts until another application instance registers in the same process (feature tests).
 
 ## Log Levels
 
@@ -434,10 +440,14 @@ class MyService {
         self::setLogger(FileLoggerFactory::getLogger('service.log'));
         
         // Or use global logger from registry (automatic fallback)
-        self::setLogger(); // Uses LoggerRegistry::getLogger()
+        self::setLogger(); // Drops the logger of this class and follows LoggerRegistry::getLogger()
     }
 }
 ```
+
+A constructor that takes a logger passes it to `$this->initializeLogger($logger)`: it then applies to this class (all its
+instances). Other classes use it only as long as neither `LoggerRegistry::setLogger()` nor a resolver (Laravel bridge)
+provides one.
 
 `FileLoggerFactory::getLogger()` is a process-wide singleton ("configure once"): only the first call configures
 the file, later calls return the same logger and ignore their arguments. For a separate file, call
@@ -468,7 +478,9 @@ class UserService {
 ### Fallback Logging System
 
 When no logger is available, the trait provides intelligent fallbacks. Without a logger only NOTICE and more
-severe messages are written; DEBUG and INFO are dropped.
+severe messages are written; DEBUG and INFO are dropped. The same applies if the logger itself throws (disk full): the
+calling code goes on, `logErrorAndThrow()` throws the exception you asked for, and the failure is reported once per
+class. Only an unknown log level still throws `Psr\Log\InvalidArgumentException`.
 
 1. **Primary**: Uses configured PSR-3 logger
 2. **Fallback 1**: PHP error_log() if the `error_log` ini setting is set
@@ -543,7 +555,7 @@ $logger = new FileLogger(
     logFile: '/var/log/app.log',
     logLevel: LogLevel::INFO,
     failSafe: true,           // Fall back to a private file if the log directory is not writable (see below)
-    maxFileSize: 5000000,     // 5MB before rotation
+    maxFileSize: 5000000,     // 5MB before rotation (at least 1)
     rotateLogs: true,         // Archive as <file>.YYYYmmdd_HHMMSS when rotating
     maxArchiveFiles: 10       // Keep at most 10 archives (null = unlimited)
 );
@@ -556,7 +568,8 @@ an unusable log directory is reported once per process in PHP's `error_log` (on 
 is set).
 
 If the rotation fails (the directory belongs to someone else), the logger reports it once and keeps writing to the
-existing file. If writing itself fails, `log()` throws `FileNotWrittenException`.
+existing file. If writing itself fails, `log()` throws `FileNotWrittenException`; the methods of the `ErrorLog` trait
+and `ErrorHandler` catch it and use their fallback.
 
 ### Redaction of Secrets
 
@@ -571,9 +584,11 @@ control character filtering. `ErrorLog` and `ErrorHandler` therefore do both bef
 
 - Secrets in the context are masked by the same rule. The context stays an array and objects stay the same objects, so
   the framework can still format an exception under the key `exception`. Text inside objects is not touched.
-- Line breaks and other control characters are removed from the message.
+- Line breaks and other control characters are removed from the message, including U+0080-U+009F, U+2028 and U+2029.
 - Line breaks in context strings are written out as `\n`: Laravel's formatter would otherwise turn them into real line
   breaks, and a value could forge a log line. The lines of a stack trace (`#0 …`, `#1 …`) keep their breaks.
+- Monolog and Laravel insert `{placeholder}` values once more. If a value itself contains `{key}` and the context has that
+  key, it is written as `{ key }`, so that it is not replaced by another value.
 
 Entries you send to such a logger yourself do not pass through here; use `LoggerAbstract::sanitizeFor()` for them.
 
@@ -743,7 +758,30 @@ This is a personal toolkit for Daniel Schuppelius's projects. For bugs or featur
 
 ## Versions
 
-### Next version — Redaction for third-party loggers
+### Next version
+
+- `ErrorHandler`: an uncaught exception in the web answers with status 500 instead of an empty page with 200, as PHP does
+  without a handler. Only if no headers were sent and no error status is set; nothing about the exception goes to the
+  browser. An instance from `createUnregistered()` leaves the status to the caller.
+- `ErrorLog`: a logger given to a constructor (`initializeLogger()`) no longer replaces the logger of the whole process.
+  It applies to that class, and to others only if nothing else is configured (`LoggerRegistry::offerLogger()`). Use
+  `LoggerRegistry::setLogger()` or the static `setLogger()` to replace it everywhere. `setLogger()` without an argument
+  follows the registry instead of keeping its current logger.
+- `ErrorLog`: if the logger throws, the entry goes to the fallback and the calling code goes on (see
+  [Fallback Logging System](#fallback-logging-system)). Calling `log()` on the logger directly still throws.
+- `LoggerRegistry::resetLogger()` also drops the loggers of single classes. New: `forgetLogger()` (keeps the resolver).
+- Laravel bridge: booting no longer drops a logger set in a provider's `register()`; a new application instance does.
+  Tested with Laravel 13, too.
+- Placeholders are inserted once: a value containing `{key}` is no longer replaced by another context value, neither in
+  the loggers of this package nor in Monolog. New: `LoggerAbstract::escapePlaceholders()`.
+- C1 control characters (U+0080-U+009F) and the line separators U+2028/U+2029 are removed like other control characters.
+- `FileLogger`: `maxFileSize` below 1 throws `InvalidArgumentException`; with several rotations per second the newest
+  archives are kept, not the oldest; a log file recreated during a parallel rotation gets `filePermissions` instead of the
+  umask (not in thread-safe PHP builds).
+- An entry that could not be written no longer suppresses the next identical one as a repetition.
+- `ext-mbstring` is declared as a requirement (it was already needed).
+
+### 2.11.0 — Redaction for third-party loggers
 
 - `ErrorLog` and `ErrorHandler` mask secrets and filter control characters before they pass an entry to a logger from
   outside this package (Laravel bridge, Monolog); so far only the loggers of this package did. See
@@ -774,4 +812,4 @@ commit) and therefore skipped v2.8.0, which normalizes to the same version. Requ
   saved terminal settings go to `stty` as one argument and are restored on every path.
 - `OsHelper::canExecuteShellCommands()` stays, but the toolkit itself no longer needs a shell.
 
-Releases are tagged in Git; `git tag --sort=-v:refname` lists them (latest: v2.8.2). There is no separate changelog file — the tags and the commit history are the record.
+Releases are tagged in Git; `git tag --sort=-v:refname` lists them (latest: v2.11.0). There is no separate changelog file — the tags and the commit history are the record.

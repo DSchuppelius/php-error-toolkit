@@ -25,13 +25,20 @@ use Psr\Log\LoggerInterface;
  * the same worker and can route another tenant's log records to the wrong sink.
  *
  * For those runtimes prefer {@see setLoggerResolver()} bound to the current
- * request/container, and call {@see resetLogger()} at each request boundary
- * (the Laravel bridge does this in boot()). Do not use setLogger() to route
- * logs per tenant inside a shared worker.
+ * request/container, and call {@see forgetLogger()} at each request boundary
+ * (keeps the resolver). The Laravel bridge installs such a resolver and forgets
+ * the explicit loggers only when a new application instance registers. Do not use
+ * setLogger() to route logs per tenant inside a shared worker.
  */
 class LoggerRegistry {
     private static ?LoggerInterface $logger = null;
     private static ?Closure $resolver = null;
+
+    /** Logger a single object was given; used only if nothing else is configured */
+    private static ?LoggerInterface $offered = null;
+
+    /** @var array<class-string, Closure(): void> Classes holding a logger of their own (ErrorLog trait) */
+    private static array $classLoggers = [];
 
     public static function setLogger(LoggerInterface $logger): void {
         self::$logger = $logger;
@@ -59,7 +66,7 @@ class LoggerRegistry {
         }
 
         if (self::$resolver === null) {
-            return null;
+            return self::$offered;
         }
 
         // Resolver results are DELIBERATELY NOT cached in self::$logger:
@@ -76,15 +83,53 @@ class LoggerRegistry {
         try {
             $resolved = (self::$resolver)();
         } catch (\Throwable) {
-            return null;
+            return self::$offered;
         }
 
-        return $resolved instanceof LoggerInterface ? $resolved : null;
+        return $resolved instanceof LoggerInterface ? $resolved : self::$offered;
+    }
+
+    /**
+     * Offers the logger a single object was given in its constructor. It serves the
+     * classes that got none (e.g. the HTTP exceptions of an API client), but only as
+     * long as neither {@see setLogger()} nor a resolver provides one: a client must
+     * not redirect the logs of the whole process.
+     */
+    public static function offerLogger(LoggerInterface $logger): void {
+        self::$offered = $logger;
     }
 
     public static function resetLogger(): void {
-        self::$logger = null;
+        self::forgetLogger();
         self::$resolver = null;
+    }
+
+    /**
+     * Drops the explicitly set logger and the loggers single classes hold through
+     * the ErrorLog trait. A registered resolver stays in place.
+     */
+    public static function forgetLogger(): void {
+        self::$logger = null;
+        self::$offered = null;
+
+        $classLoggers = self::$classLoggers;
+        self::$classLoggers = [];
+        foreach ($classLoggers as $forget) {
+            $forget();
+        }
+    }
+
+    /**
+     * Announces a class that holds a logger of its own, so that {@see forgetLogger()}
+     * reaches it, too.
+     *
+     * @internal used by the ErrorLog trait
+     *
+     * @param class-string $class
+     * @param Closure(): void $forget
+     */
+    public static function registerClassLogger(string $class, Closure $forget): void {
+        self::$classLoggers[$class] = $forget;
     }
 
     public static function hasLogger(): bool {

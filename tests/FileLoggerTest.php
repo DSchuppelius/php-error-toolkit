@@ -14,6 +14,7 @@ namespace Tests;
 
 use ERRORToolkit\Exceptions\FileSystem\FileNotWrittenException;
 use ERRORToolkit\Logger\FileLogger;
+use InvalidArgumentException;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LogLevel;
 
@@ -184,6 +185,65 @@ class FileLoggerTest extends TestCase {
     }
 
     /**
+     * Bei mehreren Rotationen je Sekunde bleiben die neuesten Archive: Ein gelöschter Name
+     * wird nicht wieder vergeben, und der Zähler zählt als Zahl (_10 nach _9).
+     */
+    public function test_archive_cap_keeps_the_newest_archives_of_the_same_second(): void {
+        // Klammern im Pfad sind für glob() ein Muster
+        $dir = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'rotnew[1]_' . uniqid();
+        mkdir($dir);
+        $logFile = $dir . DIRECTORY_SEPARATOR . 'app.log';
+        $foreign = $logFile . '.error.20250101_000001';
+        file_put_contents($foreign, 'Archiv eines anderen Protokolls');
+
+        try {
+            $logger = new FileLogger($logFile, LogLevel::DEBUG, maxFileSize: 1, enableDeduplication: false, writeBom: false, maxArchiveFiles: 3);
+            for ($i = 1; $i <= 14; $i++) {
+                $logger->info("Eintrag {$i}.");
+            }
+
+            $kept = [];
+            foreach (scandir($dir) ?: [] as $name) {
+                if (preg_match('/Eintrag (\d+)\./', (string) @file_get_contents($dir . DIRECTORY_SEPARATOR . $name), $match) === 1) {
+                    $kept[] = (int) $match[1];
+                }
+            }
+            sort($kept);
+
+            $this->assertSame([11, 12, 13, 14], $kept);
+            $this->assertFileExists($foreign);
+        } finally {
+            foreach (array_diff(scandir($dir) ?: [], ['.', '..']) as $name) {
+                unlink($dir . DIRECTORY_SEPARATOR . $name);
+            }
+            rmdir($dir);
+        }
+    }
+
+    /** Ohne Größe über 0 würde bei jedem Eintrag rotiert. */
+    public function test_max_file_size_below_one_is_rejected(): void {
+        $logger = new FileLogger($this->testLogFile, maxFileSize: 1);
+        try {
+            $logger->setMaxFileSize(0);
+            $this->fail('setMaxFileSize(0) muss abgelehnt werden');
+        } catch (InvalidArgumentException) {
+            $this->assertSame(1, $logger->getMaxFileSize());
+        }
+
+        $this->expectException(InvalidArgumentException::class);
+        new FileLogger($this->testLogFile, maxFileSize: -1);
+    }
+
+    /** Aus ISO-8859-1 umgewandelte Bytes 80-9F sind Steuerzeichen und kommen nicht in die Datei. */
+    public function test_control_characters_do_not_appear_by_charset_conversion(): void {
+        $logger = new FileLogger($this->testLogFile, enableDeduplication: false);
+        $logger->error("latin1 \x9B31m\x85 M\xFCller \xDF\x85");
+
+        $content = (string) file_get_contents($this->testLogFile);
+        $this->assertStringContainsString('latin1 31m Müller ß' . PHP_EOL, $content);
+    }
+
+    /**
      * Mehrere Prozesse rotieren dieselbe Datei: Das Neuanlegen nach dem Umbenennen darf
      * Zeilen nicht abschneiden, die ein anderer Prozess dort schon angehängt hat.
      */
@@ -193,7 +253,7 @@ class FileLoggerTest extends TestCase {
         $logFile = $dir . DIRECTORY_SEPARATOR . 'app.log';
         $processes = 6;
         $lines = 1500;
-        $code = 'require $argv[1]; $l = new ERRORToolkit\Logger\FileLogger($argv[2], "debug", true, 4000, true, false, 0660, true, null);'
+        $code = 'require $argv[1]; umask(0022); $l = new ERRORToolkit\Logger\FileLogger($argv[2], "debug", true, 4000, true, false, 0660, true, null);'
             . ' for ($i = 0; $i < (int) $argv[3]; $i++) { $l->info("Zeile $argv[4]-$i."); }';
 
         try {
@@ -208,11 +268,14 @@ class FileLoggerTest extends TestCase {
             }
 
             $total = 0;
-            foreach (glob($logFile . '*') ?: [] as $file) {
+            $permissions = [];
+            foreach (array_diff(glob($logFile . '*') ?: [], [$logFile . '.lock']) as $file) {
                 $total += substr_count((string) file_get_contents($file), 'Zeile ');
+                $permissions[sprintf('%04o', fileperms($file) & 0777)] = true;
             }
 
             $this->assertSame($processes * $lines, $total);
+            $this->assertSame(['0660'], array_map(strval(...), array_keys($permissions)), 'Auch eine Datei, die beim Schreiben neu entsteht, trägt die eingestellten Rechte');
             $this->assertSame('', file_get_contents($dir . '/out'), 'Keine Warnungen und Fehler aus dem Logger.');
         } finally {
             array_map('unlink', glob($dir . DIRECTORY_SEPARATOR . '*') ?: []);

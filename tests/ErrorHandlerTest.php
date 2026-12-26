@@ -466,7 +466,85 @@ class ErrorHandlerTest extends TestCase {
         $handler->handleException($exception);
     }
 
+    // --- HTTP-Status ----------------------------------------------
+
+    /**
+     * Ohne Handler beantwortet PHP eine ungefangene Exception mit 500. Mit Handler darf sie
+     * nicht als leere Erfolgsseite ankommen - und keine Einzelheiten verraten.
+     */
+    public function test_uncaught_exception_in_the_web_answers_with_status_500(): void {
+        $script = 'require $_SERVER["DOCUMENT_ROOT"] . "/autoload.php"; ini_set("display_errors", "0");'
+            . ' ERRORToolkit\ErrorHandler::register(new Psr\Log\NullLogger, exitOnException: isset($_GET["exit"]));'
+            . ' if (isset($_GET["status"])) { http_response_code((int) $_GET["status"]); }'
+            . ' if (isset($_GET["sent"])) { echo "Anfang"; flush(); }'
+            . ' throw new RuntimeException("geheimer Pfad");';
+
+        $answers = $this->requestFromWebServer($script, ['?exit=1', '?', '?exit=1&status=503', '?exit=1&status=302', '?exit=1&sent=1']);
+
+        $this->assertSame([
+            '?exit=1' => [500, ''],
+            '?' => [500, ''],
+            '?exit=1&status=503' => [503, ''],
+            '?exit=1&status=302' => [500, ''],
+            '?exit=1&sent=1' => [200, 'Anfang'],
+        ], $answers);
+    }
+
+    /** Ein Framework, das den Handler selbst aufruft, bestimmt seine Antwort auch selbst. */
+    public function test_unregistered_handler_leaves_the_http_status_alone(): void {
+        $script = 'require $_SERVER["DOCUMENT_ROOT"] . "/autoload.php";'
+            . ' ERRORToolkit\ErrorHandler::createUnregistered(new Psr\Log\NullLogger)->handleException(new RuntimeException("x"));'
+            . ' echo "Fehlerseite";';
+
+        $this->assertSame(['?' => [200, 'Fehlerseite']], $this->requestFromWebServer($script, ['?']));
+    }
+
     // --- Hilfsmethoden --------------------------------------------
+
+    /**
+     * Führt das Skript im eingebauten Webserver aus (die CLI kennt keinen HTTP-Status).
+     *
+     * @param list<string> $queries
+     * @return array<string, array{int, string}> Abfrage => Status und Inhalt
+     */
+    private function requestFromWebServer(string $script, array $queries): array {
+        $probe = stream_socket_server('tcp://127.0.0.1:0');
+        $this->assertNotFalse($probe);
+        $address = (string) stream_socket_get_name($probe, false);
+        fclose($probe);
+
+        $root = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'ertk_web_' . uniqid();
+        mkdir($root);
+        file_put_contents($root . '/autoload.php', '<?php require ' . var_export(dirname(__DIR__) . '/vendor/autoload.php', true) . ';');
+        file_put_contents($root . '/index.php', '<?php ' . $script);
+        $log = ['file', $root . '/server.log', 'a'];
+        $server = proc_open([PHP_BINARY, '-S', $address, '-t', $root], [['pipe', 'r'], $log, $log], $pipes);
+        $this->assertIsResource($server);
+
+        try {
+            $answers = [];
+            $context = stream_context_create(['http' => ['ignore_errors' => true, 'follow_location' => 0, 'timeout' => 10]]);
+            $deadline = microtime(true) + 10;
+            foreach ($queries as $query) {
+                // Der Server braucht einen Augenblick, bis er Verbindungen annimmt
+                while (($answer = @fopen("http://$address/index.php$query", 'r', false, $context)) === false) {
+                    $this->assertLessThan($deadline, microtime(true), 'Webserver antwortet nicht: ' . file_get_contents($root . '/server.log'));
+                    usleep(20_000);
+                }
+                $headers = stream_get_meta_data($answer)['wrapper_data'] ?? null;
+                $statusLine = is_array($headers) && is_string($headers[0] ?? null) ? $headers[0] : '';
+                $answers[$query] = [(int) (explode(' ', $statusLine)[1] ?? 0), (string) stream_get_contents($answer)];
+                fclose($answer);
+            }
+
+            return $answers;
+        } finally {
+            proc_terminate($server);
+            proc_close($server);
+            array_map('unlink', glob($root . '/*') ?: []);
+            rmdir($root);
+        }
+    }
 
     private function createMockLogger(string $expectedLevel, string $messageContains): LoggerInterface {
         $logger = $this->createMock(LoggerInterface::class);

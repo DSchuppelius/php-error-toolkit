@@ -126,6 +126,40 @@ class ErrorToolkitServiceProviderTest extends TestCase {
         $this->assertNotSame($staleLogger, $fresh, 'boot() must invalidate the logger cached for a previous app instance');
     }
 
+    /** Paket-Provider booten vor denen der Anwendung: Was deren register() setzt, gilt weiter. */
+    public function test_boot_keeps_a_logger_set_while_the_app_registers_its_providers(): void {
+        $provider = new ErrorToolkitServiceProvider($this->makeApp(null));
+        $provider->register();
+        $explicit = new NullLogger;
+        LoggerRegistry::setLogger($explicit);
+        $provider->boot();
+
+        $this->assertSame($explicit, LoggerRegistry::getLogger());
+    }
+
+    /** Ein Logger der vorigen App hängt an deren Container; die neue beginnt ohne ihn. */
+    public function test_a_new_app_instance_drops_the_logger_set_for_the_previous_one(): void {
+        $firstApp = $this->makeApp(null);
+        $first = new ErrorToolkitServiceProvider($firstApp);
+        $first->register();
+        $first->boot();
+        $stale = new NullLogger;
+        LoggerRegistry::setLogger($stale);
+
+        // Dieselbe App noch einmal ist keine neue
+        $again = new ErrorToolkitServiceProvider($firstApp);
+        $again->register();
+        $again->boot();
+        $this->assertSame($stale, LoggerRegistry::getLogger());
+
+        $second = new ErrorToolkitServiceProvider($this->makeApp(null));
+        $second->register();
+        $this->assertNotNull(LoggerRegistry::getLogger(), 'Schon beim Registrieren wird über den aktuellen Container aufgelöst');
+        $this->assertNotSame($stale, LoggerRegistry::getLogger());
+        $second->boot();
+        $this->assertNotSame($stale, LoggerRegistry::getLogger());
+    }
+
     public function test_explicitly_set_logger_wins_over_bridge(): void {
         $explicit = new NullLogger;
 
